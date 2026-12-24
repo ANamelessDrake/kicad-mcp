@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -11,9 +12,15 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from .guard import BOARD, edits
-from .types import DRCViolation, ERCViolation, Point
+from . import bom, checks, netlist
+from .guard import BOARD, SCHEMATIC, check_path, edits
+from .sexp_parser import SexpList, parse
 
+# Seconds. Generous, because dense boards take minutes on slow machines; the
+# limits only exist so that a hung process does not block the server forever.
+CHECK_TIMEOUT = 600
+EXPORT_TIMEOUT = 300
+EXPORT_3D_TIMEOUT = 900
 
 _pcbnew_python_cache: str | None = None
 
@@ -56,10 +63,13 @@ def _run_pcbnew(script: str, timeout: int = 60) -> str:
             "Install KiCad 8 (it bundles pcbnew with its Python)."
         )
     env = {**__import__("os").environ, "DISPLAY": "", "WAYLAND_DISPLAY": ""}
-    result = subprocess.run(
-        [py, "-c", script],
-        capture_output=True, text=True, timeout=timeout, env=env,
-    )
+    try:
+        result = subprocess.run(
+            [py, "-c", script],
+            capture_output=True, text=True, timeout=timeout, env=env,
+        )
+    except subprocess.TimeoutExpired as e:
+        raise RuntimeError(f"pcbnew script timed out after {timeout} s.") from e
     if result.returncode != 0:
         raise RuntimeError(f"pcbnew script failed: {result.stderr.strip() or result.stdout.strip()}")
     return result.stdout
@@ -70,179 +80,214 @@ def _find_kicad_cli() -> str | None:
     return shutil.which("kicad-cli")
 
 
-def _parse_kicad_violations(report: dict) -> list[dict]:
-    """Extract violations from kicad-cli JSON report.
-
-    kicad-cli nests violations under sheets[].violations[]. Each violation
-    has a description, severity, type, and items[] with pos info.
-    """
-    violations: list[dict] = []
-    # Try top-level violations (future-proofing)
-    violations.extend(report.get("violations", []))
-    # Parse sheet-level violations (actual kicad-cli 8 format)
-    for sheet in report.get("sheets", []):
-        violations.extend(sheet.get("violations", []))
-    # Also check unconnected_items for DRC
-    violations.extend(report.get("unconnected_items", []))
-    return violations
+def _process_output(result: subprocess.CompletedProcess) -> str:
+    """What a failed command said, from both streams, or its exit code if silent."""
+    lines = [
+        line.strip() for line in f"{result.stderr or ''}\n{result.stdout or ''}".splitlines()
+        if line.strip()
+    ]
+    return "\n".join(lines[-15:]) or f"no output, exit code {result.returncode}"
 
 
-def run_erc(file_path: str) -> list[ERCViolation]:
-    """Run ERC on a schematic using kicad-cli. Returns list of violations."""
-    cli = _find_kicad_cli()
-    if not cli:
-        raise RuntimeError("kicad-cli not found. Install KiCad 8 to use ERC.")
-
-    with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as f:
-        report_path = f.name
-
-    try:
-        result = subprocess.run(
-            [cli, "sch", "erc", "--output", report_path, "--format", "json",
-             "--severity-all", file_path],
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
-
-        violations: list[ERCViolation] = []
-        report_file = Path(report_path)
-        if report_file.exists() and report_file.stat().st_size > 0:
-            try:
-                report = json.loads(report_file.read_text())
-                for v in _parse_kicad_violations(report):
-                    loc = None
-                    # Position is on the first item, not the violation itself
-                    items = v.get("items", [])
-                    if items and "pos" in items[0]:
-                        pos = items[0]["pos"]
-                        loc = Point(pos.get("x", 0), pos.get("y", 0))
-                    violations.append(ERCViolation(
-                        severity=v.get("severity", "error"),
-                        message=v.get("description", str(v)),
-                        location=loc,
-                    ))
-            except (json.JSONDecodeError, KeyError):
-                violations.append(ERCViolation(
-                    severity="error",
-                    message=f"ERC report parse error: {result.stderr.strip() or result.stdout.strip()}",
-                ))
-        elif result.returncode != 0:
-            violations.append(ERCViolation(
-                severity="error",
-                message=f"ERC failed: {result.stderr.strip() or result.stdout.strip()}",
-            ))
-
-        return violations
-    finally:
-        Path(report_path).unlink(missing_ok=True)
-
-
-def run_drc(file_path: str) -> list[DRCViolation]:
-    """Run DRC on a PCB using kicad-cli. Returns list of violations."""
-    cli = _find_kicad_cli()
-    if not cli:
-        raise RuntimeError("kicad-cli not found. Install KiCad 8 to use DRC.")
-
-    with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as f:
-        report_path = f.name
-
-    try:
-        result = subprocess.run(
-            [cli, "pcb", "drc", "--output", report_path, "--format", "json",
-             "--severity-all", "--schematic-parity", file_path],
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
-
-        violations: list[DRCViolation] = []
-        report_file = Path(report_path)
-        if report_file.exists() and report_file.stat().st_size > 0:
-            try:
-                report = json.loads(report_file.read_text())
-                for v in _parse_kicad_violations(report):
-                    loc = None
-                    items = v.get("items", [])
-                    if items and "pos" in items[0]:
-                        pos = items[0]["pos"]
-                        loc = Point(pos.get("x", 0), pos.get("y", 0))
-                    violations.append(DRCViolation(
-                        severity=v.get("severity", "error"),
-                        message=v.get("description", str(v)),
-                        location=loc,
-                    ))
-            except (json.JSONDecodeError, KeyError):
-                violations.append(DRCViolation(
-                    severity="error",
-                    message=f"DRC report parse error: {result.stderr.strip() or result.stdout.strip()}",
-                ))
-        elif result.returncode != 0:
-            violations.append(DRCViolation(
-                severity="error",
-                message=f"DRC failed: {result.stderr.strip() or result.stdout.strip()}",
-            ))
-
-        return violations
-    finally:
-        Path(report_path).unlink(missing_ok=True)
-
-
-def export_pcb_image(
-    file_path: str,
-    output_path: str,
-    layers: list[str] | None = None,
-    dpi: int = 300,
+def _run_kicad_cli(
+    args: list[str], input_path: str, action: str, timeout: float = EXPORT_TIMEOUT,
+    output_path: str | Path | None = None,
 ) -> str:
-    """Export a PCB image (SVG) using kicad-cli."""
+    """Run kicad-cli on input_path and return its stdout.
+
+    Raises FileNotFoundError if the input is missing and RuntimeError if
+    kicad-cli is missing, fails, times out, or does not write output_path
+    (some exporters exit with 0 without having written anything).
+    """
     cli = _find_kicad_cli()
     if not cli:
-        raise RuntimeError("kicad-cli not found.")
+        raise RuntimeError(f"{action} needs kicad-cli, which was not found. Install KiCad 8.")
+    if not Path(input_path).is_file():
+        raise FileNotFoundError(f"File not found: {input_path}")
 
-    if layers is None:
-        layers = ["F.Cu", "B.Cu", "Edge.Cuts"]
-
-    cmd = [cli, "pcb", "export", "svg", "--layers", ",".join(layers), "--output", output_path, file_path]
-    result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+    out = Path(output_path) if output_path is not None else None
+    before = _mtime(out)
+    try:
+        result = subprocess.run(
+            [cli, *args, str(input_path)],
+            capture_output=True, text=True, errors="replace", timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as e:
+        raise RuntimeError(f"{action} timed out after {timeout:g} s on {input_path}.") from e
     if result.returncode != 0:
-        raise RuntimeError(f"Export failed: {result.stderr.strip()}")
+        raise RuntimeError(f"{action} failed for {input_path}: {_process_output(result)}")
+    if out is not None and (_mtime(out) is None or _mtime(out) == before):
+        raise RuntimeError(f"{action} wrote no output to {out}: {_process_output(result)}")
+    return result.stdout
+
+
+def _mtime(path: Path | None) -> int | None:
+    return path.stat().st_mtime_ns if path is not None and path.is_file() else None
+
+
+def _run_check(args: list[str], file_path: str, action: str, timeout: float) -> tuple[dict, str]:
+    """Run an ERC/DRC command. Returns (parsed JSON report, stdout)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        report = Path(tmp) / "report.json"
+        stdout = _run_kicad_cli(
+            [*args, "--output", str(report), "--format", "json", "--units", "mm",
+             "--severity-all"],
+            file_path, action, timeout, output_path=report,
+        )
+        try:
+            return json.loads(report.read_text(encoding="utf-8")), stdout
+        except json.JSONDecodeError as e:
+            raise RuntimeError(f"{action} wrote an unreadable report for {file_path}: {e}") from e
+
+
+def run_erc(file_path: str, timeout: float = CHECK_TIMEOUT) -> list[checks.Violation]:
+    """Run ERC on a schematic using kicad-cli. Returns all violations.
+
+    Raises if the schematic cannot be loaded or checked.
+    """
+    report, _ = _run_check(["sch", "erc"], file_path, "ERC", timeout)
+    return checks.parse_erc(report, file_path)
+
+
+def run_drc(file_path: str, timeout: float = CHECK_TIMEOUT) -> list[checks.Violation]:
+    """Run DRC on a PCB using kicad-cli. Returns all violations."""
+    return run_drc_with_parity(file_path, timeout)[0]
+
+
+def run_drc_with_parity(
+    file_path: str, timeout: float = CHECK_TIMEOUT,
+) -> tuple[list[checks.Violation], str | None]:
+    """Run DRC on a PCB, including the comparison with its schematic.
+
+    Returns (violations, parity_note). parity_note is None when the board was
+    compared with the schematic next to it, otherwise the reason it was not.
+    Raises if the board cannot be loaded or checked.
+    """
+    args = ["pcb", "drc"]
+    schematic = Path(file_path).with_suffix(".kicad_sch")
+    if not schematic.is_file():
+        report, _ = _run_check(args, file_path, "DRC", timeout)
+        return checks.parse_drc(report), f"no schematic at {schematic}"
+    try:
+        report, _ = _run_check([*args, "--schematic-parity"], file_path, "DRC", timeout)
+    except RuntimeError as e:
+        if isinstance(e.__cause__, subprocess.TimeoutExpired):
+            raise
+        # A schematic that does not load fails the whole run. The board can
+        # still be checked; if it is the board that is broken this raises.
+        report, _ = _run_check(args, file_path, "DRC", timeout)
+        return checks.parse_drc(report), f"comparison with {schematic} failed: {e}"
+    return checks.parse_drc(report), None
+
+
+FORMATS_3D = {"step": (".step", ".stp"), "vrml": (".wrl", ".vrml"), "glb": (".glb",)}
+
+
+def export_3d(
+    file_path: str, output_path: str, fmt: str = "step", timeout: float = EXPORT_3D_TIMEOUT,
+) -> str:
+    """Export a 3D model ("step", "vrml" or "glb") using kicad-cli."""
+    fmt = fmt.lower()
+    if fmt not in FORMATS_3D:
+        raise ValueError(f"Unknown 3D format {fmt!r}; use one of: {', '.join(FORMATS_3D)}.")
+    suffix = Path(output_path).suffix.lower()
+    for other, suffixes in FORMATS_3D.items():
+        if other != fmt and suffix in suffixes:
+            raise ValueError(f"output_path ends in {suffix} but format is {fmt!r}.")
+    Path(output_path).parent.mkdir(parents=True, exist_ok=True)
+    _run_kicad_cli(["pcb", "export", fmt, "--output", str(output_path)], file_path,
+                   f"3D export ({fmt})", timeout, output_path)
     return output_path
 
 
-def export_3d(file_path: str, output_path: str, fmt: str = "step") -> str:
-    """Export 3D model using kicad-cli."""
-    cli = _find_kicad_cli()
-    if not cli:
-        raise RuntimeError("kicad-cli not found.")
+def board_layers(file_path: str) -> dict[str, str]:
+    """Layers enabled on a board: canonical name -> name shown to the user.
 
-    cmd = [cli, "pcb", "export", fmt, "--output", output_path, file_path]
-    result = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
-    if result.returncode != 0:
-        raise RuntimeError(f"3D export failed: {result.stderr.strip()}")
-    return output_path
+    Reads only the layer table at the top of the file, not the whole board.
+    """
+    text = Path(file_path).read_text(encoding="utf-8")
+    start = re.search(r"\(layers\s", text)
+    if not start:
+        raise ValueError(f"No layer table in {file_path}; is it a .kicad_pcb file?")
+    depth, quoted, pos = 0, False, start.start()
+    while pos < len(text):
+        c = text[pos]
+        if quoted:
+            if c == "\\":
+                pos += 1
+            elif c == '"':
+                quoted = False
+        elif c == '"':
+            quoted = True
+        elif c in "()":
+            depth += 1 if c == "(" else -1
+            if depth == 0:
+                break
+        pos += 1
+    layers = {}
+    for node in parse(text[start.start():pos + 1]).children:
+        if isinstance(node, SexpList) and len(node.children) >= 3:
+            name = str(node.children[1])
+            layers[name] = str(node.children[3]) if len(node.children) > 3 else name
+    return layers
 
 
-def export_gerbers(file_path: str, output_dir: str) -> list[str]:
-    """Export Gerber + drill files using kicad-cli."""
-    cli = _find_kicad_cli()
-    if not cli:
-        raise RuntimeError("kicad-cli not found.")
+# KiCad's file format abbreviates these; its UI and kicad-cli also use the long form
+_LONG_LAYER_NAMES = {
+    "F.Silkscreen": "F.SilkS", "B.Silkscreen": "B.SilkS",
+    "F.Courtyard": "F.CrtYd", "B.Courtyard": "B.CrtYd",
+    "F.Adhesive": "F.Adhes", "B.Adhesive": "B.Adhes",
+    "User.Drawings": "Dwgs.User", "User.Comments": "Cmts.User",
+    "User.Eco1": "Eco1.User", "User.Eco2": "Eco2.User",
+}
+
+
+def resolve_layers(file_path: str, layers: list[str]) -> list[str]:
+    """Translate layer names to KiCad's canonical ones, dropping repeats.
+
+    Accepts canonical names, KiCad's long names (F.Silkscreen) and names the
+    user gave the layers of this board. Raises ValueError for anything else:
+    kicad-cli only prints a warning and leaves the layer out.
+    """
+    enabled = board_layers(file_path)
+    by_user_name = {user: name for name, user in enabled.items()}
+    resolved = []
+    for layer in layers:
+        name = next((n for n in (layer, _LONG_LAYER_NAMES.get(layer), by_user_name.get(layer))
+                     if n in enabled), None)
+        if name is None:
+            raise ValueError(
+                f"Layer {layer!r} is not enabled on this board. Available: {', '.join(enabled)}")
+        resolved.append(name)
+    return list(dict.fromkeys(resolved))
+
+
+def fabrication_layers(file_path: str) -> list[str]:
+    """The layers a fab needs: all copper, mask, paste, silkscreen and board edge."""
+    wanted = {f"{side}.{kind}" for side in "FB" for kind in ("Mask", "Paste", "SilkS")}
+    wanted.add("Edge.Cuts")
+    return [n for n in board_layers(file_path) if n.endswith(".Cu") or n in wanted]
+
+
+def export_gerbers(
+    file_path: str, output_dir: str, extra_layers: list[str] | None = None,
+) -> list[str]:
+    """Export Gerber + drill files using kicad-cli.
+
+    Plots the fabrication layers, plus any extra_layers.
+    """
+    if not Path(file_path).is_file():
+        raise FileNotFoundError(f"File not found: {file_path}")
+    layers = resolve_layers(file_path, fabrication_layers(file_path) + list(extra_layers or ()))
 
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
     before = _dir_snapshot(out)
 
-    # Export gerbers
-    cmd = [cli, "pcb", "export", "gerbers", "--output", output_dir + "/", file_path]
-    result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
-    if result.returncode != 0:
-        raise RuntimeError(f"Gerber export failed: {result.stderr.strip()}")
-
-    # Export drill files
-    cmd = [cli, "pcb", "export", "drill", "--output", output_dir + "/", file_path]
-    result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
-    if result.returncode != 0:
-        raise RuntimeError(f"Drill export failed: {result.stderr.strip()}")
+    _run_kicad_cli(["pcb", "export", "gerbers", "--layers", ",".join(layers),
+                    "--output", f"{output_dir}/"], file_path, "Gerber export")
+    _run_kicad_cli(["pcb", "export", "drill", "--output", f"{output_dir}/"],
+                   file_path, "Drill export")
 
     # Only report files this run wrote, not leftovers already in the folder
     after = _dir_snapshot(out)
@@ -259,23 +304,12 @@ def export_position_file(
     smd_only: bool = True, exclude_dnp: bool = True,
 ) -> str:
     """Export component position (pick-and-place) file."""
-    cli = _find_kicad_cli()
-    if not cli:
-        raise RuntimeError("kicad-cli not found.")
-
-    cmd = [
-        cli, "pcb", "export", "pos",
-        "--format", fmt, "--units", units, "--output", output_path,
-    ]
+    args = ["pcb", "export", "pos", "--format", fmt, "--units", units, "--output", output_path]
     if smd_only:
-        cmd.append("--smd-only")
+        args.append("--smd-only")
     if exclude_dnp:
-        cmd.append("--exclude-dnp")
-    cmd.append(file_path)
-
-    result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
-    if result.returncode != 0:
-        raise RuntimeError(f"Position file export failed: {result.stderr.strip()}")
+        args.append("--exclude-dnp")
+    _run_kicad_cli(args, file_path, "Position file export", output_path=output_path)
     return output_path
 
 
@@ -287,41 +321,59 @@ def export_manufacturing(
     bom_path: str | None = None,
     refill_zones: bool = True,
     exclude_refs: list[str] | None = None,
+    schematic_path: str | None = None,
+    include_through_hole: bool = False,
+    extra_layers: list[str] | None = None,
 ) -> dict:
     """Export all manufacturing files for a fab house.
 
     Args:
         file_path: PCB file path.
         output_dir: Output directory.
-        fmt: "jlcpcb", "pcbway", or "raw" (Gerbers + drill only).
-        bom_path: Optional BOM CSV with LCSC part numbers.
+        fmt: "jlcpcb", "pcbway", or "raw" (Gerbers + drill + positions only).
+        bom_path: Optional BOM CSV; replaces the BOM made from the schematic.
         refill_zones: Refill copper zones (saving the board) before plotting,
             so pours in the Gerbers match the current layout.
         exclude_refs: Designators to leave out of the CPL and BOM (e.g. bare
             wire pads or parts you will hand-solder).
+        schematic_path: Schematic to make the BOM from. Default: the one with
+            the board's name next to the board.
+        include_through_hole: Also list through-hole parts in the CPL.
+        extra_layers: Layers to plot in addition to the fabrication layers.
 
-    The BOM only lists designators that are in the CPL (the position file
-    leaves out through-hole parts), so the fab is never asked to place a
-    part it has no coordinates for. Dropped designators are reported.
-
-    Returns dict with file list, zip path, and bom_dropped / bom_missing_lcsc.
+    The BOM only lists designators that are in the CPL, so the fab is never
+    asked to place a part it has no coordinates for. Parts the schematic marks
+    DNP or excluded from the BOM are left out of the CPL too.
     """
     import zipfile
+
+    if fmt not in ("raw", *bom.FAB_FORMATS):
+        raise ValueError(f"Unknown format {fmt!r}; use 'jlcpcb', 'pcbway' or 'raw'.")
+
+    # Read the BOM first: a bad BOM should not leave half an export behind
+    parts: list[bom.Part] = []
+    warnings: list[str] = []
+    if fmt != "raw":
+        source = schematic_path or str(Path(file_path).with_suffix(".kicad_sch"))
+        if bom_path:
+            parts = bom.read_csv(bom_path)
+        elif schematic_path or Path(source).is_file():
+            parts = schematic_parts(source)
+        else:
+            warnings.append(f"The BOM is empty: no bom_path given and no schematic at {source}.")
 
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
 
-    if fmt not in ("jlcpcb", "pcbway", "raw"):
-        raise ValueError(f"Unknown format {fmt!r}; use 'jlcpcb', 'pcbway' or 'raw'.")
-
     # 1. Export Gerbers + drill (from freshly filled zones)
     if refill_zones:
         fill_zones(file_path)
-    gerber_files = export_gerbers(file_path, output_dir)
+    gerber_files = export_gerbers(file_path, output_dir, extra_layers)
 
     # 2. Export position file
     pos_path = str(out / "positions.csv")
-    export_position_file(file_path, pos_path, fmt="csv", units="mm")
+    export_position_file(file_path, pos_path, fmt="csv", units="mm",
+                         smd_only=not include_through_hole)
 
     generated_files = [f for f in gerber_files if Path(f).name != "manufacturing.zip"]
     generated_files.append(pos_path)
@@ -329,17 +381,13 @@ def export_manufacturing(
     if fmt == "raw":
         return {"files": generated_files, "zip_path": None}
 
-    # 3. Generate fab-specific files
-    if fmt in ("jlcpcb", "pcbway"):
-        # Generate CPL (Component Placement List) from position file
-        cpl_path = str(out / f"cpl-{fmt}.csv")
-        placed = _generate_cpl(pos_path, cpl_path, fmt, set(exclude_refs or ()))
-        generated_files.append(cpl_path)
-
-        # Generate BOM
-        bom_out_path = str(out / f"bom-{fmt}.csv")
-        bom_report = _generate_bom(bom_path, bom_out_path, fmt, placed)
-        generated_files.append(bom_out_path)
+    # 3. CPL (Component Placement List) and BOM
+    not_fitted = {ref for part in parts if not part.fitted for ref in part.refs}
+    cpl_path = str(out / f"cpl-{fmt}.csv")
+    placed = _generate_cpl(pos_path, cpl_path, fmt, set(exclude_refs or ()) | not_fitted)
+    bom_out_path = str(out / f"bom-{fmt}.csv")
+    bom_report = bom.write_fab_bom(parts, bom_out_path, fmt, placed)
+    generated_files += [cpl_path, bom_out_path]
 
     # 4. Zip this run's files (each once, never a previous zip)
     zip_path = out / "manufacturing.zip"
@@ -350,10 +398,12 @@ def export_manufacturing(
             zf.write(fpath, Path(fpath).name)
     tmp_zip.replace(zip_path)
 
-    result = {"files": to_zip + [str(zip_path)], "zip_path": str(zip_path)}
-    if fmt in ("jlcpcb", "pcbway"):
-        result.update(bom_report)
-    return result
+    return {
+        "files": to_zip + [str(zip_path)], "zip_path": str(zip_path),
+        **bom_report,
+        "not_fitted": sorted(not_fitted, key=netlist.natural_key),
+        "warnings": warnings,
+    }
 
 
 def _generate_cpl(
@@ -371,98 +421,39 @@ def _generate_cpl(
     - Units: mm suffix on coordinates
     """
     import csv
-    import io
 
     rows: list[dict] = []
-    with open(pos_csv_path, "r") as f:
-        # KiCad CSV uses ',' delimiter, may have comment header lines starting with #
-        lines = [l for l in f if not l.startswith("#")]
-        reader = csv.DictReader(io.StringIO("".join(lines)))
-        for row in reader:
-            # Normalize column names (KiCad may use different casing/spacing)
-            ref = row.get("Ref", row.get("ref", row.get("Designator", "")))
-            pos_x = row.get("PosX", row.get("posx", row.get("Mid X", "0")))
-            pos_y = row.get("PosY", row.get("posy", row.get("Mid Y", "0")))
-            rot = row.get("Rot", row.get("rot", row.get("Rotation", "0")))
-            side = row.get("Side", row.get("side", row.get("Layer", "top")))
-
-            try:
-                y_val = float(pos_y.strip())
-            except (ValueError, AttributeError):
-                y_val = 0.0
-
-            try:
-                x_val = float(pos_x.strip())
-            except (ValueError, AttributeError):
-                x_val = 0.0
-
-            layer = "Top" if "top" in side.lower() or "front" in side.lower() else "Bottom"
-
-            if exclude and ref.strip() in exclude:
+    with open(pos_csv_path, encoding="utf-8-sig", newline="") as f:
+        for row in csv.DictReader(f):
+            ref = row["Ref"].strip()
+            if exclude and ref in exclude:
                 continue
             rows.append({
-                "Designator": ref.strip(),
-                "Mid X": f"{x_val}mm",
-                "Mid Y": f"{y_val}mm",
-                "Rotation": rot.strip(),
-                "Layer": layer,
+                "Designator": ref,
+                "Mid X": f"{float(row['PosX'])}mm",
+                "Mid Y": f"{float(row['PosY'])}mm",
+                "Rotation": row["Rot"].strip(),
+                "Layer": "Top" if row["Side"].strip().lower() == "top" else "Bottom",
             })
 
-    with open(output_path, "w", newline="") as f:
+    with open(output_path, "w", encoding="utf-8", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=["Designator", "Mid X", "Mid Y", "Rotation", "Layer"])
         writer.writeheader()
         writer.writerows(rows)
     return {r["Designator"] for r in rows}
 
 
-def _generate_bom(
-    bom_input_path: str | None, output_path: str, fmt: str, placed: set[str] | None = None,
-) -> dict:
-    """Generate a fab-specific BOM file.
+def load_netlist(schematic_path: str) -> netlist.Netlist:
+    """Export a schematic's netlist with kicad-cli and parse it."""
+    with tempfile.TemporaryDirectory() as tmp:
+        xml_path = str(Path(tmp) / "netlist.xml")
+        export_netlist(schematic_path, xml_path, fmt="kicadxml")
+        return netlist.parse_xml(xml_path)
 
-    If bom_input_path is provided, reads it and reformats.
-    Otherwise creates a stub BOM that the user can fill in with LCSC numbers.
-    """
-    import csv
 
-    if fmt == "jlcpcb":
-        fieldnames = ["Comment", "Designator", "Footprint", "LCSC Part Number"]
-    else:
-        fieldnames = ["Comment", "Designator", "Footprint", "Manufacturer Part"]
-
-    rows: list[dict] = []
-    dropped: list[str] = []
-    missing: list[str] = []
-
-    if bom_input_path and Path(bom_input_path).exists():
-        with open(bom_input_path, "r") as f:
-            reader = csv.DictReader(f)
-            for row in reader:
-                comment = row.get("Value", row.get("Comment", row.get("value", "")))
-                designator = row.get("Reference", row.get("Designator", row.get("ref", "")))
-                footprint = row.get("Footprint", row.get("Package", row.get("footprint", "")))
-                lcsc = row.get("LCSC", row.get("LCSC Part Number", row.get("lcsc", "")))
-                if placed is not None:
-                    refs = [r.strip() for r in designator.split(",") if r.strip()]
-                    kept = [r for r in refs if r in placed]
-                    dropped.extend(r for r in refs if r not in placed)
-                    if not kept:
-                        continue
-                    designator = ",".join(kept)
-                if not lcsc.strip():
-                    missing.append(designator)
-                rows.append({
-                    fieldnames[0]: comment,
-                    fieldnames[1]: designator,
-                    fieldnames[2]: footprint,
-                    fieldnames[3]: lcsc,
-                })
-
-    with open(output_path, "w", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=fieldnames)
-        writer.writeheader()
-        writer.writerows(rows)
-    return {"bom_dropped": sorted(set(dropped)), "bom_missing_lcsc": missing}
+def schematic_parts(schematic_path: str) -> list[bom.Part]:
+    """All parts of a schematic (whole hierarchy), one bom.Part per designator."""
+    return bom.from_components(load_netlist(schematic_path).components)
 
 
 def export_netlist(
@@ -471,16 +462,10 @@ def export_netlist(
     """Export netlist from schematic using kicad-cli.
 
     Args:
-        fmt: Netlist format — "kicadsexpr" (default) or "kicadxml".
+        fmt: Netlist format, "kicadsexpr" (default) or "kicadxml".
     """
-    cli = _find_kicad_cli()
-    if not cli:
-        raise RuntimeError("kicad-cli not found.")
-
-    cmd = [cli, "sch", "export", "netlist", "--format", fmt, "--output", output_path, schematic_path]
-    result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
-    if result.returncode != 0:
-        raise RuntimeError(f"Netlist export failed: {result.stderr.strip()}")
+    _run_kicad_cli(["sch", "export", "netlist", "--format", fmt, "--output", output_path],
+                   schematic_path, "Netlist export", output_path=output_path)
     return output_path
 
 

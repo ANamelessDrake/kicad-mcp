@@ -127,19 +127,3 @@ class PCBData:
     vias: list[ViaInfo] = field(default_factory=list)
     zones: list[ZoneInfo] = field(default_factory=list)
     board_outline: list[Point] = field(default_factory=list)
-
-
-@dataclass
-class ERCViolation:
-    """An ERC violation."""
-    severity: str
-    message: str
-    location: Point | None = None
-
-
-@dataclass
-class DRCViolation:
-    """A DRC violation."""
-    severity: str
-    message: str
-    location: Point | None = None
