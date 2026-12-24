@@ -11,7 +11,11 @@ import signal
 import sys
 from dataclasses import asdict
 
-from . import cli, jlcpcb, library, pcb, project, schematic
+from mcp.server.fastmcp import Image
+
+from . import (
+    bom, checks, cli, jlcpcb, library, netlist, pcb, project, render, schematic,
+)
 from .threaded_mcp import ThreadedFastMCP
 
 
@@ -557,14 +561,124 @@ def schematic_rename_label(file_path: str, old_name: str, new_name: str) -> dict
 
 
 @mcp.tool()
-def schematic_run_erc(file_path: str) -> dict:
+def schematic_run_erc(
+    file_path: str,
+    severity: str | None = None,
+    types: list[str] | None = None,
+    limit: int = 100,
+    timeout: int = cli.CHECK_TIMEOUT,
+) -> dict:
     """Run Electrical Rules Check (ERC) on a schematic using kicad-cli.
 
-    Returns {violations: [{severity, message, location}], count}.
-    Requires KiCad 8 to be installed.
+    Checks the whole hierarchy below file_path, so pass the root sheet.
+
+    Args:
+        file_path: Path to the .kicad_sch file.
+        severity: Only return "error", "warning" or "exclusion" (violations
+            the user excluded in KiCad). Default: all.
+        types: Only return these violation types, e.g. ["pin_not_connected"].
+        limit: Return at most this many, errors first (default 100, 0 = all).
+        timeout: Max seconds (default 600).
+
+    Returns {violations, count, matching, returned, truncated, counts}:
+    - violations: [{severity, message, location, type, category, sheet, items}];
+      items: [{description, uuid, location}] are the objects involved, and the
+      top-level location is that of the first. Locations are {x, y} in mm, on
+      the sheet given by the sheet path ("/" is the root).
+    - count: all violations; matching: those that pass the filters.
+    - truncated: true if limit cut the list short.
+    - counts: {by_severity, by_type, by_category} over all violations,
+      whatever the filters and limit.
+
+    Fails if the schematic can't be loaded. Requires KiCad 8.
     """
-    violations = cli.run_erc(file_path)
-    return {"violations": [asdict(v) for v in violations], "count": len(violations)}
+    logger.info("schematic_run_erc: %s", file_path)
+    return checks.summarize(cli.run_erc(file_path, timeout), severity, types, limit=limit)
+
+
+@mcp.tool()
+def schematic_export_image(
+    file_path: str,
+    output_dir: str,
+    format: str = "png",
+    dpi: int = 200,
+    pages: list[int] | None = None,
+    region: list[float] | None = None,
+    max_images: int = 4,
+):
+    """Draw a schematic's sheets as images: files on disk, plus images to look at.
+
+    Args:
+        file_path: Path to the .kicad_sch file (the root sheet for a hierarchy).
+        output_dir: Directory for the files, one per sheet, named after it.
+        format: "png" (default; needs rsvg-convert, ImageMagick or Inkscape) or "svg".
+        dpi: Resolution of PNG files, 10-2400 (default 200). Lowered if needed
+            to keep the longest side within 8000 pixels.
+        pages: Page numbers to export, 1 = root sheet (default: all sheets).
+        region: Only show [x1, y1, x2, y2] in mm, in schematic coordinates; use
+            it with pages to zoom in on small text.
+        max_images: How many sheets to also return as images (default 4,
+            0 = none). They are about 1568 pixels wide, independent of dpi.
+
+    Returns {sheets: [{page, output_path, region_mm, dpi, width_px, height_px}],
+    page_count, previews} followed by the images, in the order of sheets.
+    """
+    logger.info("schematic_export_image: %s", file_path)
+    info, images = render.schematic_images(
+        file_path, output_dir, format, dpi, pages, region, max_images)
+    return [info, *(Image(data=png, format="png") for png in images)]
+
+
+@mcp.tool()
+def schematic_export_pdf(file_path: str, output_path: str) -> dict:
+    """Export a schematic as a PDF with one page per sheet.
+
+    Args:
+        file_path: Path to the .kicad_sch file (the root sheet for a hierarchy).
+        output_path: Output PDF file path.
+
+    Returns {output_path}.
+    """
+    logger.info("schematic_export_pdf: %s", file_path)
+    return render.schematic_pdf(file_path, output_path)
+
+
+@mcp.tool()
+def schematic_export_bom(
+    file_path: str, output_path: str, format: str = "generic", include_dnp: bool = False,
+) -> dict:
+    """Export a bill of materials (CSV) from a schematic, all sheets included.
+
+    Parts with the same value, footprint and part numbers share a line. Symbols
+    excluded from the BOM are left out, and DNP symbols too unless include_dnp.
+    LCSC numbers (C12345) come from symbol fields named LCSC, LCSC Part Number,
+    JLCPCB Part # and similar; manufacturer part numbers from MPN,
+    Manufacturer Part Number and similar.
+
+    Args:
+        file_path: Path to the .kicad_sch file (the root sheet for a hierarchy).
+        output_path: Output CSV file path.
+        format: "generic" (default; Reference, Quantity, Value, Footprint, LCSC
+            Part Number, Manufacturer, Manufacturer Part Number, DNP), "jlcpcb"
+            or "pcbway" (the fab's columns). All can be passed to
+            pcb_export_manufacturing as bom_path.
+        include_dnp: List DNP parts, marked in the DNP column. "generic" only.
+
+    Returns {output_path, bom_lines, bom_missing_lcsc}; bom_missing_lcsc has the
+    designators of each line without a part number.
+    """
+    logger.info("schematic_export_bom: %s format=%s", file_path, format)
+    if format != "generic" and format not in bom.FAB_FORMATS:
+        raise ValueError(f"Unknown format {format!r}; use 'generic', 'jlcpcb' or 'pcbway'.")
+    if format != "generic" and include_dnp:
+        raise ValueError("include_dnp needs format 'generic': fab BOMs have no DNP column.")
+    parts = cli.schematic_parts(file_path)
+    if format == "generic":
+        report = bom.write_generic_bom(parts, output_path, include_dnp)
+    else:
+        report = bom.write_fab_bom(parts, output_path, format)
+    return {"output_path": output_path, "bom_lines": report["bom_lines"],
+            "bom_missing_lcsc": report["bom_missing_lcsc"]}
 
 
 # ── PCB Tools ────────────────────────────────────────────────────────────────
@@ -1095,14 +1209,47 @@ def pcb_delete_vias(file_path: str, uuids: list[str]) -> dict:
 
 
 @mcp.tool()
-def pcb_run_drc(file_path: str) -> dict:
+def pcb_run_drc(
+    file_path: str,
+    severity: str | None = None,
+    types: list[str] | None = None,
+    category: str | None = None,
+    limit: int = 100,
+    timeout: int = cli.CHECK_TIMEOUT,
+) -> dict:
     """Run Design Rules Check (DRC) on a PCB using kicad-cli.
 
-    Returns {violations: [{severity, message, location}], count}.
-    Requires KiCad 8 to be installed.
+    Also lists unrouted connections, and compares the board with the schematic
+    of the same name next to it.
+
+    Args:
+        file_path: Path to the .kicad_pcb file.
+        severity: Only return "error", "warning" or "exclusion" (violations
+            the user excluded in KiCad). Default: all.
+        types: Only return these violation types, e.g. ["clearance"].
+        category: Only return "violation" (design rules), "unconnected"
+            (missing connections) or "parity" (differences with the schematic).
+        limit: Return at most this many, errors first (default 100, 0 = all).
+        timeout: Max seconds (default 600).
+
+    Returns {violations, count, matching, returned, truncated, counts,
+    parity_checked, parity_note}:
+    - violations: [{severity, message, location, type, category, sheet, items}];
+      items: [{description, uuid, location}] are the objects involved, and the
+      top-level location is that of the first (null if there is none).
+      Locations are {x, y} in mm. sheet is always null.
+    - count: all violations; matching: those that pass the filters.
+    - truncated: true if limit cut the list short.
+    - counts: {by_severity, by_type, by_category} over all violations,
+      whatever the filters and limit.
+    - parity_checked: false if there was no usable schematic; parity_note says why.
+
+    Fails if the board can't be loaded. Requires KiCad 8.
     """
-    violations = cli.run_drc(file_path)
-    return {"violations": [asdict(v) for v in violations], "count": len(violations)}
+    logger.info("pcb_run_drc: %s", file_path)
+    violations, parity_note = cli.run_drc_with_parity(file_path, timeout)
+    return {**checks.summarize(violations, severity, types, category, limit),
+            "parity_checked": parity_note is None, "parity_note": parity_note}
 
 
 @mcp.tool()
@@ -1111,47 +1258,102 @@ def pcb_export_image(
     output_path: str,
     layers: list[str] | None = None,
     dpi: int = 300,
+    region: list[float] | None = None,
+    margin: float = 5,
+    mirror: bool = False,
+    background: str = render.DARK_BACKGROUND,
+    return_image: bool = True,
+):
+    """Draw a PCB as an image, cropped to the board: a file, plus an image to look at.
+
+    Args:
+        file_path: Path to the .kicad_pcb file.
+        output_path: Output file, .png or .svg. PNG (and the returned image)
+            needs rsvg-convert, ImageMagick or Inkscape.
+        layers: Layers to draw, bottom to top: later ones cover earlier ones.
+            Default: B.Cu, F.Cu, F.SilkS, Edge.Cuts. For the back of a board
+            use ["B.Cu", "B.SilkS", "Edge.Cuts"] with mirror=true.
+        dpi: Resolution of a PNG file, 10-2400 (default 300). Lowered if needed
+            to keep the longest side within 8000 pixels.
+        region: Only show [x1, y1, x2, y2] in mm, in board coordinates, to zoom in.
+        margin: Space around the board outline in mm (default 5). Ignored with
+            region, or if the board has no outline (then everything is shown).
+        mirror: Flip left to right, as seen from the back.
+        background: Background color of PNG and returned image (default
+            "#001023", KiCad's dark one); e.g. "white".
+        return_image: Also return the image, about 1568 pixels on its longest
+            side independent of dpi (default true).
+
+    Returns {output_path, layers, region_mm, dpi, width_px, height_px} followed
+    by the image. The pixel values are only there for PNG files.
+    """
+    logger.info("pcb_export_image: %s", file_path)
+    info, png = render.board_image(file_path, output_path, layers, dpi, region, margin,
+                                   mirror, background, return_image)
+    return [info, Image(data=png, format="png")] if png else [info]
+
+
+@mcp.tool()
+def pcb_export_pdf(
+    file_path: str, output_path: str, layers: list[str] | None = None,
 ) -> dict:
-    """Export a PCB image (SVG) for visual review.
+    """Export board layers as a one-page PDF at 1:1 scale, drawn over each other.
+
+    KiCad draws copper over all other layers here, so pours hide silkscreen
+    text. For one layer per page call it once per layer.
 
     Args:
         file_path: Path to the .kicad_pcb file.
-        output_path: Output SVG file path.
-        layers: List of layers to include (default: F.Cu, B.Cu, Edge.Cuts).
-        dpi: Resolution in DPI (default 300).
+        output_path: Output PDF file path.
+        layers: Layers to draw (default: B.Cu, F.Cu, F.SilkS, Edge.Cuts).
 
-    Returns the output file path.
+    Returns {output_path, layers}.
     """
-    path = cli.export_pcb_image(file_path, output_path, layers, dpi)
+    logger.info("pcb_export_pdf: %s", file_path)
+    return render.board_pdf(file_path, output_path, layers)
+
+
+@mcp.tool()
+def pcb_export_3d(
+    file_path: str, output_path: str, format: str = "step",
+    timeout: int = cli.EXPORT_3D_TIMEOUT,
+) -> dict:
+    """Export a 3D model of the PCB with its components.
+
+    Components whose 3D model files are not installed are missing from the result.
+
+    Args:
+        file_path: Path to the .kicad_pcb file.
+        output_path: Output file path, with the extension of the format.
+        format: "step" (.step/.stp, default), "vrml" (.wrl) or "glb" (.glb).
+        timeout: Max seconds (default 900).
+
+    Returns {output_path}.
+    """
+    logger.info("pcb_export_3d: %s format=%s", file_path, format)
+    path = cli.export_3d(file_path, output_path, format, timeout)
     return {"output_path": path}
 
 
 @mcp.tool()
-def pcb_export_3d(file_path: str, output_path: str, format: str = "step") -> dict:
-    """Export 3D model of the PCB.
-
-    Args:
-        file_path: Path to the .kicad_pcb file.
-        output_path: Output file path.
-        format: Export format — "step" or "vrml" (default "step").
-
-    Returns the output file path.
-    """
-    path = cli.export_3d(file_path, output_path, format)
-    return {"output_path": path}
-
-
-@mcp.tool()
-def pcb_export_gerbers(file_path: str, output_dir: str) -> dict:
+def pcb_export_gerbers(
+    file_path: str, output_dir: str, extra_layers: list[str] | None = None,
+) -> dict:
     """Export Gerber and drill files for manufacturing.
+
+    Plots what a fab needs: all copper layers of the board, mask, paste,
+    silkscreen and Edge.Cuts. Copper zones are plotted as last filled; run
+    pcb_fill_zones first if the board changed.
 
     Args:
         file_path: Path to the .kicad_pcb file.
         output_dir: Output directory for Gerber files.
+        extra_layers: More layers to plot, e.g. ["F.Fab", "User.Drawings"].
 
-    Returns a list of generated file paths.
+    Returns {files}: the paths of the files written.
     """
-    files = cli.export_gerbers(file_path, output_dir)
+    logger.info("pcb_export_gerbers: %s", file_path)
+    files = cli.export_gerbers(file_path, output_dir, extra_layers)
     return {"files": files}
 
 
@@ -1162,38 +1364,55 @@ def pcb_export_manufacturing(
     format: str = "jlcpcb",
     bom_path: str | None = None,
     exclude_refs: list[str] | None = None,
+    schematic_path: str | None = None,
+    include_through_hole: bool = False,
+    extra_layers: list[str] | None = None,
 ) -> dict:
     """Export all manufacturing files for a fab house in one call.
 
-    Generates Gerbers, drill files, component placement (CPL), and BOM,
-    then zips everything into manufacturing.zip.
+    Refills copper zones (saving the board), then generates Gerbers, drill
+    files, component placement (CPL) and BOM, and zips them into
+    manufacturing.zip. Only files written by this run are zipped.
+
+    The BOM is made from the schematic, with LCSC part numbers from symbol
+    fields named LCSC, LCSC Part Number, JLCPCB Part # and similar. Parts marked
+    DNP or excluded from the BOM there are left out of both BOM and CPL.
 
     For JLCPCB format:
     - CPL with columns: Designator, Mid X, Mid Y, Rotation, Layer, in the same
       coordinate frame as the Gerbers
     - BOM with columns: Comment, Designator, Footprint, LCSC Part Number
 
-    Only files written by this run are zipped; leftovers in output_dir are ignored.
-
     Args:
         file_path: Path to the .kicad_pcb file.
         output_dir: Output directory for all manufacturing files.
-        format: "jlcpcb" (default), "pcbway", or "raw" (Gerbers + drill only).
-        bom_path: Optional path to a BOM CSV with LCSC part numbers.
+        format: "jlcpcb" (default), "pcbway" (BOM lists manufacturer part
+            numbers), or "raw" (Gerbers, drill and position file; no zip).
+        bom_path: BOM CSV to use instead of the schematic. Needs a Reference,
+            Refs or Designator column; "R1, R2" and "R1-R4" are understood.
         exclude_refs: Designators to leave out of the CPL and BOM (bare wire
             pads, hand-soldered parts).
+        schematic_path: Root schematic for the BOM (default: the .kicad_sch with
+            the board's name next to it).
+        include_through_hole: Also place through-hole parts (default false: only
+            surface-mount parts are in the CPL and BOM).
+        extra_layers: Layers to plot besides copper, mask, paste, silkscreen and
+            Edge.Cuts, e.g. ["F.Fab"].
 
-    Copper zones are refilled (and the board saved) before plotting. The BOM
-    only lists parts present in the CPL; through-hole parts, which the position
-    file omits, are reported in bom_dropped. Rows without an LCSC number are
-    reported in bom_missing_lcsc.
-
-    Returns JSON with generated files, zip path, bom_dropped, bom_missing_lcsc.
+    Returns {files, zip_path} and, unless format is "raw":
+    - bom_lines: number of BOM lines
+    - bom_dropped: parts left out of the BOM because they are not in the CPL
+      (through-hole parts, exclude_refs, parts not on the board)
+    - bom_missing_lcsc: BOM lines without a part number
+    - placed_without_bom: parts in the CPL that no BOM line covers
+    - not_fitted: parts left out as DNP or excluded from the BOM
+    - warnings: e.g. that the BOM is empty because no schematic was found
     """
     logger.info("pcb_export_manufacturing: %s format=%s", file_path, format)
-    result = cli.export_manufacturing(file_path, output_dir, format, bom_path,
-                                      exclude_refs=exclude_refs)
-    return result
+    return cli.export_manufacturing(
+        file_path, output_dir, format, bom_path, exclude_refs=exclude_refs,
+        schematic_path=schematic_path, include_through_hole=include_through_hole,
+        extra_layers=extra_layers)
 
 
 # ── Utility Tools ────────────────────────────────────────────────────────────
@@ -1226,16 +1445,36 @@ def list_footprints(query: str) -> dict:
 
 
 @mcp.tool()
-def get_netlist(schematic_path: str) -> str:
-    """Extract netlist from a schematic (component-to-net mapping).
+def get_netlist(
+    schematic_path: str,
+    format: str = "kicad",
+    net: str | None = None,
+    ref: str | None = None,
+) -> str | dict:
+    """Extract the netlist from a schematic: which pins are connected.
 
-    Uses kicad-cli to export the netlist. Requires KiCad 8.
+    Prefer format "compact", or a net or ref filter: the KiCad netlist also
+    repeats all component and library data and gets very long.
 
     Args:
-        schematic_path: Path to the .kicad_sch file.
+        schematic_path: Path to the .kicad_sch file (the root sheet for a hierarchy).
+        format: "kicad" (default): KiCad's S-expression netlist as text.
+            "compact": only the connections, structured as below.
+        net: Only this net. "SDA" also finds "/SDA" and "/sheet/SDA"; * and ?
+            are wildcards. Implies "compact".
+        ref: Only nets connected to this component, e.g. "U1", with all their
+            pins. Implies "compact".
 
-    Returns the netlist in KiCad's S-expression netlist format.
+    Returns the netlist text, or for compact {nets, net_count, unconnected_pins}:
+    nets maps each net name to [{ref, pin, function}] (function is the pin's
+    name, left out if it has none); unconnected_pins lists pins in the same form.
+    Fails if the net or component does not exist. Requires KiCad 8.
     """
+    if format not in ("kicad", "compact"):
+        raise ValueError(f"Unknown format {format!r}; use 'kicad' or 'compact'.")
+    if format == "compact" or net is not None or ref is not None:
+        return netlist.compact(cli.load_netlist(schematic_path), net, ref)
+
     import tempfile
     from pathlib import Path
 

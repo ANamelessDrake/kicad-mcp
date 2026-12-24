@@ -5,7 +5,7 @@ import shutil
 
 import pytest
 
-from kicad_mcp import cli, library
+from kicad_mcp import cli, library, render
 
 needs_symbol_libs = pytest.mark.skipif(
     not (library.symbol_dir() / "Device.kicad_sym").exists(),
@@ -21,6 +21,20 @@ needs_kicad_cli = pytest.mark.skipif(
 needs_pcbnew = pytest.mark.skipif(
     cli._find_pcbnew_python() is None, reason="pcbnew Python module not installed"
 )
+needs_svg_converter = pytest.mark.skipif(
+    render.find_converter() is None, reason="no SVG to PNG converter installed"
+)
+
+
+@pytest.fixture
+def fake_kicad_cli(tmp_path, monkeypatch):
+    """Put a shell script in place of kicad-cli: fake_kicad_cli("exit 3")."""
+    def install(script: str) -> None:
+        exe = tmp_path / "fake-kicad-cli"
+        exe.write_text(f"#!/bin/sh\n{script}\n")
+        exe.chmod(0o755)
+        monkeypatch.setattr(cli, "_find_kicad_cli", lambda: str(exe))
+    return install
 
 
 @pytest.fixture(scope="session", autouse=True)
