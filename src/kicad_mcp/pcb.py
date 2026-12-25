@@ -10,9 +10,20 @@ import logging
 import math
 import re
 import uuid
+from collections.abc import Sequence
 from pathlib import Path
 
-from . import guard, library, libtables, validate
+from . import board_items, guard, library, libtables, validate
+from .board_items import (
+    at_angle as _at_angle,
+    pick_by_uuid,
+    pick_footprint,
+    reference as _get_fp_reference,
+    xy as _xy,
+)
+from .board_read import read_pcb  # noqa: F401 (part of this module's API)
+from .geometry import to_board as _pad_absolute_position
+from .geometry import to_board as _pad_absolute_position
 from .guard import BOARD, edits
 from .sexp_parser import (
     QuotedString,
@@ -22,16 +33,6 @@ from .sexp_parser import (
     parse,
     parse_file,
     write_file,
-)
-from .types import (
-    FootprintInstance,
-    NetInfo,
-    PadInfo,
-    PCBData,
-    Point,
-    TraceInfo,
-    ViaInfo,
-    ZoneInfo,
 )
 
 logger = logging.getLogger("kicad_mcp")
@@ -90,10 +91,6 @@ def _norm360(angle: float) -> float:
     return 0.0 if a == 360 else a
 
 
-def _at_angle(at_node: SexpList) -> float:
-    return float(at_node.children[3]) if len(at_node.children) >= 4 else 0.0
-
-
 def _set_at(at_node: SexpList, x: float, y: float, angle: float, keep_zero: bool) -> None:
     """Rewrite an (at x y [angle]) node; KiCad omits a zero angle on footprints and pads."""
     at_node.children = ["at", x, y]
@@ -101,31 +98,8 @@ def _set_at(at_node: SexpList, x: float, y: float, angle: float, keep_zero: bool
         at_node.children.append(angle)
 
 
-def _rotate_local(x: float, y: float, angle: float) -> tuple[float, float]:
-    """Rotate a footprint-local offset by a KiCad angle (counterclockwise on screen, Y down)."""
-    rad = math.radians(angle)
-    c, s = math.cos(rad), math.sin(rad)
-    return x * c + y * s, -x * s + y * c
-
-
-def _pad_absolute_position(fp_x: float, fp_y: float, fp_rot: float, px: float, py: float) -> tuple[float, float]:
-    dx, dy = _rotate_local(px, py, fp_rot)
-    return round(fp_x + dx, 6), round(fp_y + dy, 6)
-
-
 def _is_text(node: SexpList) -> bool:
     return node.tag in ("property", "fp_text")
-
-
-def _get_fp_reference(fp_node: SexpList) -> str:
-    """Get the reference designator from a footprint node."""
-    for prop in fp_node.find_all("property"):
-        if len(prop.children) >= 3 and str(prop.children[1]) == "Reference":
-            return str(prop.children[2])
-    for text in fp_node.find_all("fp_text"):  # KiCad 7 and older
-        if len(text.children) >= 3 and str(text.children[1]) == "reference":
-            return str(text.children[2])
-    return ""
 
 
 def _find_footprint(root: SexpList, reference: str) -> SexpList | None:
@@ -133,219 +107,6 @@ def _find_footprint(root: SexpList, reference: str) -> SexpList | None:
         if _get_fp_reference(fp) == reference:
             return fp
     return None
-
-
-def _fp_uuid(fp: SexpList) -> str:
-    uuid_node = fp.find("uuid")
-    return str(uuid_node.children[1]) if uuid_node and len(uuid_node.children) >= 2 else ""
-
-
-# ── Reading ─────────────────────────────────────────────────────────────────
-
-
-def read_pcb(file_path: str) -> PCBData:
-    """Read and parse a .kicad_pcb file into structured data."""
-    root = _load(file_path)
-    data = PCBData()
-
-    # Parse nets
-    for net_node in root.find_all("net"):
-        if len(net_node.children) >= 3:
-            data.nets.append(NetInfo(
-                number=int(net_node.children[1]),
-                name=str(net_node.children[2]),
-            ))
-
-    # Parse footprints
-    for fp in root.find_all("footprint"):
-        if len(fp.children) < 2:
-            continue
-        fp_lib = str(fp.children[1])
-
-        layer_node = fp.find("layer")
-        layer = str(layer_node.children[1]) if layer_node and len(layer_node.children) >= 2 else "F.Cu"
-
-        at_node = fp.find("at")
-        x = float(at_node.children[1]) if at_node and len(at_node.children) >= 2 else 0.0
-        y = float(at_node.children[2]) if at_node and len(at_node.children) >= 3 else 0.0
-        rot = float(at_node.children[3]) if at_node and len(at_node.children) >= 4 else 0.0
-
-        ref = value = ""
-        for prop in fp.find_all("property"):
-            if len(prop.children) >= 3:
-                pname = str(prop.children[1])
-                pval = str(prop.children[2])
-                if pname == "Reference":
-                    ref = pval
-                elif pname == "Value":
-                    value = pval
-        if not ref:
-            ref = _get_fp_reference(fp)
-
-        pads: list[PadInfo] = []
-        for pad in fp.find_all("pad"):
-            if len(pad.children) >= 2:
-                pad_num = str(pad.children[1])
-                net_node = pad.find("net")
-                net_num = int(net_node.children[1]) if net_node and len(net_node.children) >= 2 else 0
-                net_name = str(net_node.children[2]) if net_node and len(net_node.children) >= 3 else ""
-                pad_at = pad.find("at")
-                px = float(pad_at.children[1]) if pad_at and len(pad_at.children) >= 2 else 0.0
-                py = float(pad_at.children[2]) if pad_at and len(pad_at.children) >= 3 else 0.0
-                ax, ay = _pad_absolute_position(x, y, rot, px, py)
-                pads.append(PadInfo(
-                    number=pad_num, net_number=net_num, net_name=net_name,
-                    position=Point(px, py), absolute_position=Point(ax, ay),
-                ))
-
-        data.footprints.append(FootprintInstance(
-            uuid=_fp_uuid(fp), footprint_lib=fp_lib, reference=ref, value=value,
-            position=Point(x, y), rotation=rot, layer=layer, pads=pads,
-        ))
-
-    # Parse traces (segments)
-    for seg in root.find_all("segment"):
-        start_node = seg.find("start")
-        end_node = seg.find("end")
-        width_node = seg.find("width")
-        layer_node = seg.find("layer")
-        net_node = seg.find("net")
-        uuid_node = seg.find("uuid")
-
-        sx = float(start_node.children[1]) if start_node and len(start_node.children) >= 3 else 0.0
-        sy = float(start_node.children[2]) if start_node and len(start_node.children) >= 3 else 0.0
-        ex = float(end_node.children[1]) if end_node and len(end_node.children) >= 3 else 0.0
-        ey = float(end_node.children[2]) if end_node and len(end_node.children) >= 3 else 0.0
-        width = float(width_node.children[1]) if width_node and len(width_node.children) >= 2 else 0.25
-        layer = str(layer_node.children[1]) if layer_node and len(layer_node.children) >= 2 else "F.Cu"
-        net = int(net_node.children[1]) if net_node and len(net_node.children) >= 2 else 0
-        seg_uuid = str(uuid_node.children[1]) if uuid_node and len(uuid_node.children) >= 2 else ""
-
-        data.traces.append(TraceInfo(
-            uuid=seg_uuid, start=Point(sx, sy), end=Point(ex, ey),
-            width=width, layer=layer, net=net,
-        ))
-
-    # Parse vias
-    for via in root.find_all("via"):
-        at_node = via.find("at")
-        size_node = via.find("size")
-        drill_node = via.find("drill")
-        net_node = via.find("net")
-        uuid_node = via.find("uuid")
-
-        vx = float(at_node.children[1]) if at_node and len(at_node.children) >= 2 else 0.0
-        vy = float(at_node.children[2]) if at_node and len(at_node.children) >= 3 else 0.0
-        size = float(size_node.children[1]) if size_node and len(size_node.children) >= 2 else 0.8
-        drill = float(drill_node.children[1]) if drill_node and len(drill_node.children) >= 2 else 0.4
-        net = int(net_node.children[1]) if net_node and len(net_node.children) >= 2 else 0
-        via_uuid = str(uuid_node.children[1]) if uuid_node and len(uuid_node.children) >= 2 else ""
-
-        data.vias.append(ViaInfo(uuid=via_uuid, position=Point(vx, vy), size=size, drill=drill, net=net))
-
-    # Parse zones
-    for zone in root.find_all("zone"):
-        net_node = zone.find("net")
-        net_name_node = zone.find("net_name")
-        layer_node = zone.find("layer")
-        uuid_node = zone.find("uuid")
-        polygon = zone.find("polygon")
-
-        net_num = int(net_node.children[1]) if net_node and len(net_node.children) >= 2 else 0
-        net_name = str(net_name_node.children[1]) if net_name_node and len(net_name_node.children) >= 2 else ""
-        layer = str(layer_node.children[1]) if layer_node and len(layer_node.children) >= 2 else "F.Cu"
-        zone_uuid = str(uuid_node.children[1]) if uuid_node and len(uuid_node.children) >= 2 else ""
-
-        outline: list[Point] = []
-        if polygon:
-            pts_node = polygon.find("pts")
-            if pts_node:
-                for xy_node in pts_node.find_all("xy"):
-                    if len(xy_node.children) >= 3:
-                        outline.append(Point(float(xy_node.children[1]), float(xy_node.children[2])))
-
-        data.zones.append(ZoneInfo(uuid=zone_uuid, net_number=net_num, net_name=net_name, layer=layer, outline=outline))
-
-    data.board_outline = [Point(x, y) for x, y in _board_outline(root)]
-    return data
-
-
-def _xy(node: SexpList | None) -> tuple[float, float] | None:
-    if node is None or len(node.children) < 3:
-        return None
-    return float(node.children[1]), float(node.children[2])
-
-
-def _on_edge_cuts(node: SexpList) -> bool:
-    layer_node = node.find("layer")
-    return bool(layer_node and len(layer_node.children) >= 2 and str(layer_node.children[1]) == "Edge.Cuts")
-
-
-def _polygon_area(points: list[tuple[float, float]]) -> float:
-    return abs(sum(
-        points[i][0] * points[(i + 1) % len(points)][1]
-        - points[(i + 1) % len(points)][0] * points[i][1]
-        for i in range(len(points))
-    )) / 2
-
-
-def _board_outline(root: SexpList) -> list[tuple[float, float]]:
-    """Return the board outline as an ordered list of corner points.
-
-    Lines and arcs on Edge.Cuts are chained end to end into closed loops;
-    rectangles and polygons are loops already. Arcs contribute their
-    midpoint so the shape stays recognizable. When there are several loops
-    (cutouts), the one enclosing the largest area is the outline.
-    """
-    loops: list[list[tuple[float, float]]] = []
-    segments: list[list[tuple[float, float]]] = []  # each: [start, (mid,) end]
-
-    for child in root.children:
-        if not isinstance(child, SexpList) or not _on_edge_cuts(child):
-            continue
-        if child.tag == "gr_rect":
-            s, e = _xy(child.find("start")), _xy(child.find("end"))
-            if s and e:
-                loops.append([s, (e[0], s[1]), e, (s[0], e[1])])
-        elif child.tag == "gr_poly":
-            pts = child.find("pts")
-            if pts:
-                loop = [p for p in (_xy(xy) for xy in pts.find_all("xy")) if p]
-                if len(loop) >= 3:
-                    loops.append(loop)
-        elif child.tag in ("gr_line", "gr_arc"):
-            s, e = _xy(child.find("start")), _xy(child.find("end"))
-            if s and e:
-                mid = _xy(child.find("mid")) if child.tag == "gr_arc" else None
-                segments.append([s, mid, e] if mid else [s, e])
-
-    def close(a: tuple[float, float], b: tuple[float, float]) -> bool:
-        return abs(a[0] - b[0]) < 1e-4 and abs(a[1] - b[1]) < 1e-4
-
-    remaining = segments[:]
-    while remaining:
-        seg = remaining.pop(0)
-        chain = list(seg)
-        extended = True
-        while extended and not close(chain[0], chain[-1]):
-            extended = False
-            for i, other in enumerate(remaining):
-                if close(other[0], chain[-1]):
-                    chain.extend(other[1:])
-                elif close(other[-1], chain[-1]):
-                    chain.extend(list(reversed(other))[1:])
-                else:
-                    continue
-                remaining.pop(i)
-                extended = True
-                break
-        if len(chain) > 2 and close(chain[0], chain[-1]):
-            chain.pop()
-        loops.append(chain)
-
-    if not loops:
-        return []
-    return max(loops, key=lambda lp: (_polygon_area(lp) if len(lp) >= 3 else 0, len(lp)))
 
 
 # ── Nets ────────────────────────────────────────────────────────────────────
@@ -570,7 +331,7 @@ def flip_footprint(file_path: str, reference: str, to_layer: str = "B.Cu") -> bo
         raise ValueError("to_layer must be 'F.Cu' or 'B.Cu'.")
     root = _load(file_path)
 
-    fp = _find_footprint(root, reference)
+    fp = pick_footprint(root, reference)
     if fp is None:
         return False
     layer_node = fp.find("layer")
@@ -742,7 +503,7 @@ def move_footprint(
         validate.number(rotation, "rotation")
     root = _load(file_path)
 
-    fp = _find_footprint(root, reference)
+    fp = pick_footprint(root, reference)
     if fp is None:
         return False
     at_node = fp.find("at")
@@ -804,27 +565,84 @@ def add_via(
     y: float,
     size: float = 0.8,
     drill: float = 0.4,
+    via_type: str = "through",
+    layers: Sequence[str] | None = None,
 ) -> str:
-    """Add a via at position. Returns the UUID."""
+    """Add a via at position. Returns the UUID.
+
+    A "blind", "buried" or "micro" via needs layers, its first and last
+    copper layer.
+    """
     x, y = validate.coordinate(x, "x"), validate.coordinate(y, "y")
     validate.drilled(size, drill, "size")
     root = _load(file_path)
-    via_uuid = _add_via_to_root(root, net_name, x, y, size, drill)
+    span = _via_span(root, via_type, layers)
+    via_uuid = _add_via_to_root(root, net_name, x, y, size, drill, via_type, span)
     write_file(file_path, root)
     return via_uuid
 
 
+# Via type -> the word KiCad puts after "via"; it doesn't tell blind from buried
+VIA_TYPES = {"through": "", "blind": "blind ", "buried": "blind ", "micro": "micro "}
+
+
+def _via_span(
+    root: SexpList, via_type: str, layers: Sequence[str] | None
+) -> tuple[str, str]:
+    """Return a via's first and last layer, front to back, checking they suit its type."""
+    if via_type not in VIA_TYPES:
+        raise ValueError(f"via_type must be one of {tuple(VIA_TYPES)}, not {via_type!r}.")
+    if layers is None:
+        if via_type != "through":
+            raise ValueError(f"A {via_type} via needs layers, its first and last copper layer.")
+        return "F.Cu", "B.Cu"
+    if isinstance(layers, str) or len(layers) != 2 or layers[0] == layers[1]:
+        raise ValueError(f"layers must be two different copper layers, not {layers!r}.")
+    for layer in layers:
+        _check_copper_layer(root, layer)
+    copper = board_items.copper_layers(root)
+    first, last = sorted(layers, key=copper.index)
+    outer = (first == copper[0]) + (last == copper[-1])
+    if via_type == "through" and outer != 2:
+        raise ValueError(
+            f"A through via goes from {copper[0]} to {copper[-1]}. For {first} to {last} "
+            "use via_type 'blind', 'buried' or 'micro'."
+        )
+    if via_type == "blind" and outer != 1:
+        raise ValueError("A blind via connects one outer layer to an inner one.")
+    if via_type == "buried" and outer:
+        raise ValueError("A buried via connects two inner layers.")
+    if via_type == "micro" and copper.index(last) - copper.index(first) != 1:
+        raise ValueError("A micro via connects two neighbouring copper layers.")
+    return first, last
+
+
 def _add_via_to_root(
-    root: SexpList, net_name: str, x: float, y: float, size: float, drill: float
+    root: SexpList, net_name: str, x: float, y: float, size: float, drill: float,
+    via_type: str = "through", span: tuple[str, str] = ("F.Cu", "B.Cu"),
 ) -> str:
     net_num = _ensure_net(root, net_name)
     via_uuid = _new_uuid()
     via_sexp = (
-        f'(via (at {x} {y}) (size {size}) (drill {drill}) '
-        f'(layers "F.Cu" "B.Cu") (net {net_num}) (uuid "{via_uuid}"))'
+        f'(via {VIA_TYPES[via_type]}(at {x} {y}) (size {size}) (drill {drill}) '
+        f'(layers "{span[0]}" "{span[1]}") (net {net_num}) (uuid "{via_uuid}"))'
     )
     root.children.append(parse(via_sexp))
     return via_uuid
+
+
+def _zone_layers(root: SexpList, layer: str | Sequence[str]) -> str:
+    """Return the (layer ...) or (layers ...) list for a zone, in the board's layer order."""
+    names = [layer] if isinstance(layer, str) else list(layer)
+    copper = board_items.copper_layers(root)
+    if "*.Cu" in names:
+        names = copper
+    if not names:
+        raise ValueError("A zone needs at least one copper layer.")
+    for name in names:
+        _check_copper_layer(root, name)
+    quoted = [f'"{esc(name)}"' for name in copper if name in names]
+    return f"({'layer' if len(quoted) == 1 else 'layers'} {' '.join(quoted)})"
 
 
 ZONE_FILL_TYPES = ("solid", "hatch")
@@ -836,7 +654,7 @@ ZONE_PAD_CONNECTIONS = {"thermal": "", "solid": "yes ", "none": "no "}
 def add_zone(
     file_path: str,
     net_name: str,
-    layer: str,
+    layer: str | Sequence[str],
     outline_points: list[tuple[float, float]],
     fill_type: str = "solid",
     priority: int = 0,
@@ -845,6 +663,7 @@ def add_zone(
 ) -> str:
     """Add a copper zone/pour. Returns the UUID.
 
+    layer is one copper layer or a list of them; "*.Cu" means all.
     fill_type is "solid" or "hatch" (a 1 mm grid of 1.5 mm openings).
     Where zones overlap, the higher priority fills first. pad_connection is
     "thermal" (spokes), "solid" (full copper, for high current) or "none".
@@ -861,7 +680,7 @@ def add_zone(
     outline_points = validate.points(outline_points, 3, "A zone outline")
 
     root = _load(file_path)
-    _check_copper_layer(root, layer)
+    layers = _zone_layers(root, layer)
 
     net_num = _ensure_net(root, net_name)
     zone_uuid = _new_uuid()
@@ -873,7 +692,7 @@ def add_zone(
     )
     pts_str = " ".join(f"(xy {x} {y})" for x, y in outline_points)
     zone_sexp = (
-        f'(zone (net {net_num}) (net_name "{esc(net_name)}") (layer "{esc(layer)}") '
+        f'(zone (net {net_num}) (net_name "{esc(net_name)}") {layers} '
         f'(uuid "{zone_uuid}") (hatch edge 0.5) '
         f'{f"(priority {priority}) " if priority else ""}'
         f'(connect_pads {ZONE_PAD_CONNECTIONS[pad_connection]}(clearance {clearance})) (min_thickness 0.25) (filled_areas_thickness no) '
@@ -896,7 +715,7 @@ def set_board_outline(file_path: str, outline_points: list[tuple[float, float]])
     for child in list(root.children):
         if isinstance(child, SexpList) and child.tag in (
             "gr_line", "gr_rect", "gr_arc", "gr_poly", "gr_circle", "gr_curve",
-        ) and _on_edge_cuts(child):
+        ) and board_items.value(child, "layer") == "Edge.Cuts":
             root.remove_child(child)
 
     # Add new outline as line segments
@@ -922,7 +741,7 @@ def assign_net_to_pad(file_path: str, footprint_ref: str, pad_number: str, net_n
     """
     root = _load(file_path)
 
-    fp = _find_footprint(root, footprint_ref)
+    fp = pick_footprint(root, footprint_ref)
     if fp is None:
         return False
     pads = [p for p in fp.find_all("pad") if len(p.children) >= 2 and str(p.children[1]) == pad_number]
@@ -1337,23 +1156,24 @@ def set_zone_net(file_path: str, zone_uuid: str, net_name: str) -> bool:
     """Assign a net to an existing copper zone by UUID. Returns True if found."""
     root = _load(file_path)
 
-    for zone in root.find_all("zone"):
-        uuid_node = zone.find("uuid")
-        if uuid_node and len(uuid_node.children) >= 2 and str(uuid_node.children[1]) == zone_uuid:
-            net_num = _ensure_net(root, net_name)
-            net_node = zone.find("net")
-            if net_node and len(net_node.children) >= 2:
-                net_node.children[1] = net_num
-            else:
-                zone.children.insert(1, parse(f"(net {net_num})"))
-            net_name_node = zone.find("net_name")
-            if net_name_node and len(net_name_node.children) >= 2:
-                net_name_node.children[1] = QuotedString(net_name)
-            else:
-                zone.children.append(parse(f'(net_name "{esc(net_name)}")'))
-            write_file(file_path, root)
-            return True
-    return False
+    zone = pick_by_uuid(root.find_all("zone"), zone_uuid)
+    if zone is None:
+        return False
+    if zone.find("keepout") is not None:
+        raise ValueError(f"Zone {zone_uuid} is a rule area (keepout), which has no net.")
+    net_num = _ensure_net(root, net_name)
+    net_node = zone.find("net")
+    if net_node and len(net_node.children) >= 2:
+        net_node.children[1] = net_num
+    else:
+        zone.children.insert(1, parse(f"(net {net_num})"))
+    net_name_node = zone.find("net_name")
+    if net_name_node and len(net_name_node.children) >= 2:
+        net_name_node.children[1] = QuotedString(net_name)
+    else:
+        zone.children.append(parse(f'(net_name "{esc(net_name)}")'))
+    write_file(file_path, root)
+    return True
 
 
 @edits(BOARD)
@@ -1361,42 +1181,41 @@ def delete_by_uuid(file_path: str, target_uuid: str) -> bool:
     """Delete any PCB element by UUID. Returns True if found and deleted."""
     root = _load(file_path)
 
-    def _search_and_remove(parent: SexpList) -> bool:
-        for child in list(parent.children):
-            if isinstance(child, SexpList):
-                uuid_node = child.find("uuid")
-                if uuid_node and len(uuid_node.children) >= 2:
-                    if str(uuid_node.children[1]) == target_uuid:
-                        parent.remove_child(child)
-                        return True
-                if _search_and_remove(child):
-                    return True
+    parents = {id(item): (parent, item) for parent, item in board_items.walk(root)}
+    found = pick_by_uuid((item for _, item in parents.values()), target_uuid)
+    if found is None:
         return False
-
-    found = _search_and_remove(root)
-    if found:
-        write_file(file_path, root)
-    return found
+    parents[id(found)][0].remove_child(found)
+    write_file(file_path, root)
+    return True
 
 
 @edits(BOARD)
 def delete_footprint(
     file_path: str, reference: str | None = None, target_uuid: str | None = None
 ) -> dict:
-    """Delete a footprint by reference or UUID. Returns {deleted, reference}."""
+    """Delete a footprint by reference or UUID. Returns {deleted, reference}.
+
+    With both, the UUID decides and the reference has to match it.
+    """
     if not reference and not target_uuid:
         raise ValueError("Provide at least one of reference or uuid.")
 
     root = _load(file_path)
 
-    for fp in root.find_all("footprint"):
-        fp_ref = _get_fp_reference(fp)
-        if (reference and fp_ref == reference) or (target_uuid and _fp_uuid(fp) == target_uuid):
-            root.remove_child(fp)
-            write_file(file_path, root)
-            return {"deleted": True, "reference": fp_ref}
-
-    return {"deleted": False}
+    if target_uuid:
+        fp = pick_by_uuid(root.find_all("footprint"), target_uuid)
+        if fp is not None and reference and _get_fp_reference(fp) != reference:
+            raise ValueError(
+                f"UUID {target_uuid} belongs to {_get_fp_reference(fp)!r}, not to {reference!r}."
+            )
+    else:
+        fp = pick_footprint(root, reference)
+    if fp is None:
+        return {"deleted": False}
+    root.remove_child(fp)
+    write_file(file_path, root)
+    return {"deleted": True, "reference": _get_fp_reference(fp)}
 
 
 @edits(BOARD)
@@ -1417,12 +1236,6 @@ def delete_footprints_batch(
         return []
 
     root = _load(file_path)
-    by_ref: dict[str, SexpList] = {}
-    by_uuid: dict[str, SexpList] = {}
-    for fp in root.find_all("footprint"):
-        by_ref.setdefault(_get_fp_reference(fp), fp)
-        by_uuid.setdefault(_fp_uuid(fp), fp)
-
     results: list[dict] = []
     to_remove: list[SexpList] = []
 
@@ -1434,9 +1247,9 @@ def delete_footprints_batch(
         return True
 
     for ref in references:
-        results.append({"deleted": mark(by_ref.get(ref)), "reference": ref})
+        results.append({"deleted": mark(pick_footprint(root, ref)), "reference": ref})
     for u in uuids:
-        fp = by_uuid.get(u)
+        fp = pick_by_uuid(root.find_all("footprint"), u)
         entry = {"deleted": mark(fp), "uuid": u}
         if fp is not None:
             entry["reference"] = _get_fp_reference(fp)
@@ -1452,36 +1265,29 @@ def delete_footprints_batch(
 
 @edits(BOARD)
 def delete_elements_batch(
-    file_path: str, uuids: list[str], element_type: str | None = None
+    file_path: str, uuids: list[str], element_type: str | tuple[str, ...] | None = None
 ) -> list[bool]:
     """Delete multiple PCB elements by UUID in a single read/write cycle.
 
-    If element_type is specified ("segment", "via", "zone", etc.), only
-    matches top-level elements of that type. Otherwise matches any element.
+    If element_type is given ("via", ("segment", "arc"), etc.), only matches
+    top-level elements of those types. Otherwise matches any top-level element.
     """
     if not uuids:
         return []
 
     root = _load(file_path)
-    target_set = set(uuids)
-    found: dict[str, bool] = {u: False for u in uuids}
-
-    for child in list(root.children):
-        if not isinstance(child, SexpList):
-            continue
-        if element_type and child.tag != element_type:
-            continue
-        uuid_node = child.find("uuid")
-        if uuid_node and len(uuid_node.children) >= 2:
-            child_uuid = str(uuid_node.children[1])
-            if child_uuid in target_set:
-                root.remove_child(child)
-                found[child_uuid] = True
-
-    if any(found.values()):
+    types = (element_type,) if isinstance(element_type, str) else element_type
+    index = board_items.index_by_uuid(
+        child for child in root.children
+        if isinstance(child, SexpList) and (types is None or child.tag in types)
+    )
+    found = [board_items.pick_from_index(index, u) for u in uuids]
+    doomed = {id(node) for node in found if node is not None}
+    if doomed:
+        root.children = [child for child in root.children if id(child) not in doomed]
         write_file(file_path, root)
 
-    return [found[u] for u in uuids]
+    return [node is not None for node in found]
 
 
 # ── Schematic sync ──────────────────────────────────────────────────────────

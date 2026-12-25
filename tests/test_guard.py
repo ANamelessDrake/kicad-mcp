@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from kicad_mcp import cli, guard, pcb, project, schematic
+from kicad_mcp import board_read, board_repair, cli, guard, pcb, project, schematic
 from kicad_mcp.sexp_parser import parse_file
 from tests.conftest import needs_footprint_libs, needs_pcbnew, needs_symbol_libs
 
@@ -79,6 +79,10 @@ BOARD_EDITS = {
     "delete_footprints_batch": lambda p: pcb.delete_footprints_batch(p, ["R1"]),
     "delete_elements_batch": lambda p: pcb.delete_elements_batch(p, ["x"]),
     "autoroute": lambda p: pcb.autoroute(p, strategy="simple"),
+    "repair_uuids": board_repair.repair_uuids,
+    "read_board": board_read.read_board,
+    "list_footprints": board_read.list_footprints,
+    "list_nets": board_read.list_nets,
     "fill_zones": cli.fill_zones,
     "set_copper_layers": lambda p: cli.set_copper_layers(p, 4),
     "read_pcb": pcb.read_pcb,

@@ -15,8 +15,8 @@ from pathlib import Path
 from mcp.server.fastmcp import Image
 
 from . import (
-    autowire, bom, checks, cli, jlcpcb, libinfo, library, libtables, netlist, netquery, pcb,
-    project, render, schematic, sheet_items, sheets,
+    autowire, board_read, board_repair, bom, checks, cli, jlcpcb, libinfo, library, libtables,
+    netlist, netquery, pcb, project, render, schematic, sheet_items, sheets,
 )
 from .threaded_mcp import ThreadedFastMCP
 
@@ -1090,15 +1090,110 @@ def schematic_export_bom(
 
 
 @mcp.tool()
-def pcb_read(file_path: str) -> dict:
-    """Read and parse a .kicad_pcb file.
+def pcb_read(
+    file_path: str,
+    sections: list[str] | None = None,
+    region: list[float] | None = None,
+    layer: str | None = None,
+    net: str | None = None,
+    refs: list[str] | None = None,
+) -> dict:
+    """Read a .kicad_pcb file: all of it, or the items that match every filter given.
 
-    Returns structured JSON with footprints (ref, position, rotation, layer, pad nets),
-    traces, vias, zones, board outline, and net list.
+    A whole board can be hundreds of kilobytes. Use pcb_list_footprints and
+    pcb_list_nets for an overview, then filters here for the details.
+
+    Args:
+        file_path: Path to the .kicad_pcb file.
+        sections: What to return: "nets", "footprints" (with pads), "traces"
+            (straight and curved), "vias", "zones" (copper zones and rule areas),
+            "board_outline", "board_cutouts", "other_outlines", "texts",
+            "graphics" (lines, shapes, dimensions and images, those on Edge.Cuts
+            too) and "layers". Default: all but the last three; with refs only
+            footprints, and with net the first five.
+        region: [x1, y1, x2, y2] in mm. Keeps footprints whose origin or a pad's
+            center is inside, and other items whose bounding box reaches in.
+        layer: Keeps tracks, zones, texts and graphics on this layer, vias that
+            reach it, and footprints placed on that side ("F.Cu" or "B.Cu").
+        net: Exact net name. Keeps its tracks, vias and zones, and footprints
+            with a pad on it. Texts and graphics are not affected.
+        refs: Reference designators of the footprints to keep.
+
+    Returns the sections, the board thickness, and "counts", the size of every
+    section of the whole board. Positions are in mm with Y down, angles in
+    degrees. A pad has "position" relative to its footprint before rotation and
+    "absolute_position" on the board. A trace with "mid" is an arc through that
+    point. "not_allowed" marks a zone as a rule area. Curved edges in outlines
+    are given as short lines. Flags such as "locked", "dnp" and "filled" appear
+    only when true, and unset values are left out. Fails on an unknown section,
+    layer or net.
     """
     logger.info("pcb_read: %s", file_path)
-    data = pcb.read_pcb(file_path)
-    return asdict(data)
+    return board_read.read_board(file_path, sections, region, layer, net, refs)
+
+
+@mcp.tool()
+def pcb_list_footprints(
+    file_path: str,
+    region: list[float] | None = None,
+    layer: str | None = None,
+    net: str | None = None,
+    refs: list[str] | None = None,
+) -> dict:
+    """List the footprints on a board, one short entry each, without their pads.
+
+    Args:
+        file_path: Path to the .kicad_pcb file.
+        region: Only those with their origin or a pad's center in
+            [x1, y1, x2, y2], in mm.
+        layer: Only those on this side, "F.Cu" or "B.Cu".
+        net: Only those with a pad on this net (exact name).
+        refs: Only these reference designators.
+
+    Returns {footprints, count}, sorted by reference. Each has ref, value, lib,
+    x and y (mm), rotation (degrees), layer, pads (how many), and dnp and locked
+    when true. Those that share a reference also have their uuid, which the
+    editing tools accept in place of the reference.
+    """
+    found = board_read.list_footprints(file_path, region, layer, net, refs)
+    return {"footprints": found, "count": len(found)}
+
+
+@mcp.tool()
+def pcb_list_nets(file_path: str, query: str | None = None) -> dict:
+    """List a board's nets with how much copper each has.
+
+    Args:
+        file_path: Path to the .kicad_pcb file.
+        query: Only nets whose name contains this text, ignoring case.
+
+    Returns {nets, count}. Each net has name, pads, traces, vias and zones, all
+    but the name being numbers of items.
+    """
+    found = board_read.list_nets(file_path, query)
+    return {"nets": found, "count": len(found)}
+
+
+@mcp.tool()
+def pcb_repair_uuids(file_path: str, dry_run: bool = False) -> dict:
+    """Give items that share a UUID their own.
+
+    Boards that went through older KiCad versions can hold many copies of one
+    UUID, mostly on the pads and texts of footprints that were duplicated.
+    Tools that find items by UUID refuse to guess between them. The first item
+    keeps the UUID and the others get new ones, and groups are updated. UUIDs
+    read before the repair may be out of date after it.
+
+    Args:
+        file_path: Path to the .kicad_pcb file.
+        dry_run: Report what would change without writing the file.
+
+    Returns {dry_run, shared_uuids, renumbered, renumbered_by_type,
+    group_members_remapped, warnings}. warnings names groups and DRC exclusions
+    whose item can't be determined.
+    """
+    logger.info("pcb_repair_uuids: %s dry_run=%s", file_path, dry_run)
+    return board_repair.repair_uuids(file_path, dry_run)
 
 
 @mcp.tool()
@@ -1142,7 +1237,8 @@ def pcb_move_footprint(
 
     Args:
         file_path: Path to the .kicad_pcb file.
-        reference: Reference designator of the footprint to move.
+        reference: Reference designator of the footprint to move, or its UUID
+            if several share the reference.
         x: New X position in mm.
         y: New Y position in mm.
         rotation: New rotation in degrees (optional, keeps current if not specified).
@@ -1185,6 +1281,8 @@ def pcb_add_via(
     y: float,
     size: float = 0.8,
     drill: float = 0.4,
+    via_type: str = "through",
+    layers: list[str] | None = None,
 ) -> dict:
     """Add a via at a position.
 
@@ -1195,10 +1293,15 @@ def pcb_add_via(
         y: Y position in mm.
         size: Via pad size in mm (default 0.8).
         drill: Via drill size in mm (default 0.4). Must be smaller than size.
+        via_type: "through" (default), "blind" (one outer layer to an inner one),
+            "buried" (between inner layers) or "micro" (between neighbouring
+            layers). Many fabs charge extra for, or don't make, the last three.
+        layers: First and last copper layer, e.g. ["F.Cu", "In1.Cu"]. Required
+            for every type but "through".
 
     Returns the UUID of the via.
     """
-    uuid = pcb.add_via(file_path, net_name, x, y, size, drill)
+    uuid = pcb.add_via(file_path, net_name, x, y, size, drill, via_type, layers)
     return {"uuid": uuid}
 
 
@@ -1206,7 +1309,7 @@ def pcb_add_via(
 def pcb_add_zone(
     file_path: str,
     net_name: str,
-    layer: str,
+    layer: str | list[str],
     outline_points: list[list[float]],
     fill_type: str = "solid",
     priority: int = 0,
@@ -1219,7 +1322,8 @@ def pcb_add_zone(
         file_path: Path to the .kicad_pcb file.
         net_name: Net name for the zone (e.g., "GND").
         layer: Copper layer enabled on this board, by its standard name (e.g.,
-            "B.Cu", "In1.Cu") even if the board renames it.
+            "B.Cu", "In1.Cu") even if the board renames it. A list of layers makes
+            one zone that covers them all; "*.Cu" means every copper layer.
         outline_points: List of at least 3 [x, y] pairs in mm defining the zone
             boundary. It is closed automatically.
         fill_type: "solid" (default) or "hatch".
@@ -1259,7 +1363,8 @@ def pcb_assign_net_to_pad(
 
     Args:
         file_path: Path to the .kicad_pcb file.
-        footprint_ref: Reference designator of the footprint.
+        footprint_ref: Reference designator of the footprint, or its UUID if
+            several share the reference.
         pad_number: Pad number (e.g., "1", "2").
         net_name: Net name to assign.
 
@@ -1476,7 +1581,8 @@ def pcb_set_zone_net(file_path: str, zone_uuid: str, net_name: str) -> dict:
         zone_uuid: UUID of the zone to update.
         net_name: Net name to assign (e.g., "GND").
 
-    Returns whether the zone was found and updated.
+    Returns whether the zone was found and updated. Fails if several zones share
+    the UUID (see pcb_repair_uuids) or the zone is a rule area.
     """
     logger.info("pcb_set_zone_net: zone %s -> %s", zone_uuid, net_name)
     ok = pcb.set_zone_net(file_path, zone_uuid, net_name)
@@ -1494,7 +1600,8 @@ def pcb_flip_footprint(
 
     Args:
         file_path: Path to the .kicad_pcb file.
-        reference: Reference designator of the footprint to flip.
+        reference: Reference designator of the footprint to flip, or its UUID
+            if several share the reference.
         to_layer: Target layer (default "B.Cu").
 
     Returns whether the footprint was found and flipped.
@@ -1554,6 +1661,9 @@ def pcb_delete_footprint(
 ) -> dict:
     """Delete a footprint from the PCB by reference or UUID.
 
+    Fails if several footprints match, listing them; then use the UUID, after
+    pcb_repair_uuids if they share that too.
+
     Args:
         file_path: Path to the .kicad_pcb file.
         reference: Reference designator (e.g., "J1", "C2"). Optional if uuid provided.
@@ -1573,6 +1683,8 @@ def pcb_delete_footprints(
 ) -> dict:
     """Delete multiple footprints in a single operation.
 
+    Fails without deleting anything if several footprints match one entry.
+
     Args:
         file_path: Path to the .kicad_pcb file.
         references: List of reference designators to delete.
@@ -1587,21 +1699,27 @@ def pcb_delete_footprints(
 
 @mcp.tool()
 def pcb_delete_traces(file_path: str, uuids: list[str]) -> dict:
-    """Delete multiple traces (segments) by UUID in a single operation.
+    """Delete multiple traces, straight or curved, by UUID in a single operation.
+
+    Fails without deleting anything if several traces share a UUID; see
+    pcb_repair_uuids.
 
     Args:
         file_path: Path to the .kicad_pcb file.
-        uuids: List of trace segment UUIDs to delete.
+        uuids: List of trace UUIDs to delete.
 
     Returns list of booleans indicating which were found and deleted.
     """
-    results = pcb.delete_elements_batch(file_path, uuids, element_type="segment")
+    results = pcb.delete_elements_batch(file_path, uuids, element_type=("segment", "arc"))
     return {"results": results, "deleted_count": sum(results)}
 
 
 @mcp.tool()
 def pcb_delete_vias(file_path: str, uuids: list[str]) -> dict:
     """Delete multiple vias by UUID in a single operation.
+
+    Fails without deleting anything if several vias share a UUID; see
+    pcb_repair_uuids.
 
     Args:
         file_path: Path to the .kicad_pcb file.

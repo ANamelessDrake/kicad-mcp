@@ -12,9 +12,9 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from . import cli, pcb
+from . import cli, geometry
 from .guard import BOARD, check_path
-from .sexp_parser import SexpList, load_design
+from .sexp_parser import load_design
 
 # KiCad's default editor background; its layer colors are chosen for it
 DARK_BACKGROUND = "#001023"
@@ -149,62 +149,13 @@ def _check_region(region: list[float]) -> Box:
     return x1, y1, x2, y2
 
 
-def _arc_points(start, mid, end) -> list[tuple[float, float]]:
-    """Points that span the bounding box of the arc through three points."""
-    (ax, ay), (bx, by), (cx, cy) = start, mid, end
-    d = 2 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by))
-    if abs(d) < 1e-9:
-        return [start, mid, end]
-    a2, b2, c2 = ax * ax + ay * ay, bx * bx + by * by, cx * cx + cy * cy
-    ox = (a2 * (by - cy) + b2 * (cy - ay) + c2 * (ay - by)) / d
-    oy = (a2 * (cx - bx) + b2 * (ax - cx) + c2 * (bx - ax)) / d
-    r = math.hypot(ax - ox, ay - oy)
-    turn = 2 * math.pi
-    first, middle, last = (math.atan2(y - oy, x - ox) for x, y in (start, mid, end))
-    if (middle - first) % turn > (last - first) % turn:
-        first, last = last, first  # clockwise: walk it from the other end
-    sweep = (last - first) % turn
-    return [start, end] + [
-        (ox + r * math.cos(a), oy + r * math.sin(a))
-        for a in (0, math.pi / 2, math.pi, -math.pi / 2) if (a - first) % turn <= sweep
-    ]
-
-
-def _shape_points(shape: SexpList) -> list[tuple[float, float]]:
-    """Points that span the bounding box of a gr_*/fp_* shape."""
-    kind = str(shape.tag).split("_")[-1]
-    at = {tag: pcb._xy(shape.find(tag)) for tag in ("start", "mid", "end", "center")}
-    if kind == "circle" and at["center"] and at["end"]:
-        (x, y), (ex, ey) = at["center"], at["end"]
-        r = math.hypot(ex - x, ey - y)
-        return [(x - r, y - r), (x + r, y - r), (x + r, y + r), (x - r, y + r)]
-    if kind == "arc" and at["start"] and at["mid"] and at["end"]:
-        return _arc_points(at["start"], at["mid"], at["end"])
-    if kind == "rect" and at["start"] and at["end"]:
-        (x1, y1), (x2, y2) = at["start"], at["end"]
-        return [(x1, y1), (x2, y1), (x2, y2), (x1, y2)]
-    pts = shape.find("pts")
-    points = [pcb._xy(p) for p in pts.find_all("xy")] if pts else [at["start"], at["end"]]
-    return [p for p in points if p]
-
-
 def board_box(file_path: str) -> Box | None:
     """Bounding box (mm) of everything on Edge.Cuts, or None without an outline."""
-    points: list[tuple[float, float]] = []
-    for node in load_design(file_path, BOARD).children:
-        if not isinstance(node, SexpList):
-            continue
-        if node.tag == "footprint":
-            at = node.find("at")
-            fx, fy = pcb._xy(at) or (0.0, 0.0)
-            angle = pcb._at_angle(at) if at else 0.0
-            for shape in node.children:
-                if isinstance(shape, SexpList) and pcb._on_edge_cuts(shape):
-                    for x, y in _shape_points(shape):
-                        dx, dy = pcb._rotate_local(x, y, angle)
-                        points.append((fx + dx, fy + dy))
-        elif pcb._on_edge_cuts(node):
-            points += _shape_points(node)
+    points = [
+        place(point)
+        for shape, place in geometry.edge_shapes(load_design(file_path, BOARD))
+        for point in geometry.extent_points(shape)
+    ]
     if not points:
         return None
     xs, ys = [p[0] for p in points], [p[1] for p in points]
