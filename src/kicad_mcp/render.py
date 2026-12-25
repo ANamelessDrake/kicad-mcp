@@ -56,7 +56,7 @@ def _converter_command(
     if kind == "inkscape":
         return [exe, "--export-type=png", f"--export-filename={png}", f"--export-dpi={dpi:.3f}",
                 f"--export-background={background}", "--export-background-opacity=1", svg]
-    return [exe, "-background", background, "-density", f"{dpi:.3f}", svg,
+    return [exe, "-limit", "thread", "4", "-background", background, "-density", f"{dpi:.3f}", svg,
             "-alpha", "remove", "-alpha", "off", f"PNG24:{png}"]
 
 
