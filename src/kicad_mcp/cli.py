@@ -549,7 +549,7 @@ def fill_zones(file_path: str) -> dict:
         file_path,
         "zones = board.Zones()\n"
         "pcbnew.ZONE_FILLER(board).Fill(zones)\n"
-        "print('zones', len(zones))\n",
+        "print('zones', sum(not zone.GetIsRuleArea() for zone in zones))\n",
         timeout=PCBNEW_TIMEOUT,
     )
     count = next((int(line.split()[1]) for line in out.splitlines() if line.startswith("zones ")), 0)

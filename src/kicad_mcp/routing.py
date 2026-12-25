@@ -1,4 +1,4 @@
-"""Route a board with Freerouting, and report honestly how much of it got routed."""
+"""Route a board with Freerouting, and report how much of it got routed."""
 
 from __future__ import annotations
 

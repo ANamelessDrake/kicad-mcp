@@ -85,7 +85,7 @@ class TestUpdate:
 
         assert result["added_footprints"] == [] and result["not_in_schematic"] == []
         changes = {c["ref"]: c for c in result["updated_footprints"]}
-        assert changes["R1"]["footprint"] == [R0603, R0805]
+        assert changes["R1"] == {"ref": "R1", "footprint": [R0603, R0805], "value": ["1k", "47k"]}
         assert changes["R5"]["reference"] == ["R2", "R5"]
         assert {f.reference: (f.value, f.footprint_lib) for f in pcb.read_pcb(board).footprints} == {
             "R1": ("47k", R0805), "R5": ("2k", R0603)}
