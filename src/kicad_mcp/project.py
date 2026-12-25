@@ -14,6 +14,7 @@ from typing import Any, TypeVar
 
 from . import validate
 from .guard import atomic_write_text, file_lock
+from .sexp_parser import SexpList, SexpParseError, parse
 
 _F = TypeVar("_F", bound=Callable[..., Any])
 
@@ -217,9 +218,10 @@ def set_custom_rules(path: str, rules: str) -> str:
     A "(version 1)" header is added if missing. Replaces the whole file.
     """
     text = rules.strip()
+    code = _without_comments(text).strip()
     depth = 0
     in_str = False
-    for ch in text:
+    for ch in code:
         if ch == '"':
             in_str = not in_str
         elif not in_str:
@@ -228,7 +230,7 @@ def set_custom_rules(path: str, rules: str) -> str:
                 raise ValueError("Unbalanced parentheses in rules")
     if depth != 0 or in_str:
         raise ValueError("Unbalanced parentheses or quotes in rules")
-    if not text.startswith("(version"):
+    if not code.startswith("(version"):
         text = "(version 1)\n" + text
     pro = project_path(path)
     if not pro.exists() and not Path(path).exists():
@@ -236,3 +238,91 @@ def set_custom_rules(path: str, rules: str) -> str:
     target = pro.with_suffix(".kicad_dru")
     atomic_write_text(target, text + "\n")
     return str(target)
+
+
+# What KiCad 8 uses for a constraint that the project file doesn't have
+_DESIGN_RULE_DEFAULTS = {
+    "min_clearance": 0.0,
+    "min_connection": 0.0,
+    "min_copper_edge_clearance": 0.5,
+    "min_hole_clearance": 0.25,
+    "min_hole_to_hole": 0.25,
+    "min_microvia_diameter": 0.2,
+    "min_microvia_drill": 0.1,
+    "min_resolved_spokes": 2,
+    "min_silk_clearance": 0.0,
+    "min_text_height": 0.8,
+    "min_text_thickness": 0.08,
+    "min_through_hole_diameter": 0.3,
+    "min_track_width": 0.0,
+    "min_via_annular_width": 0.1,
+    "min_via_diameter": 0.5,
+    "solder_mask_to_copper_clearance": 0.0,
+}
+
+
+def get_design_rules(path: str) -> dict:
+    """Board-wide constraints in force, and which of them are KiCad's defaults."""
+    _, data = _load(path)
+    stored = ((data.get("board") or {}).get("design_settings") or {}).get("rules") or {}
+    return {
+        "rules": {key: stored.get(key, default) for key, default in _DESIGN_RULE_DEFAULTS.items()},
+        "defaults": [key for key in _DESIGN_RULE_DEFAULTS if key not in stored],
+    }
+
+
+@_locks_project
+def delete_net_class(path: str, name: str) -> dict:
+    """Delete a net class; its nets go back to Default. Returns the patterns removed with it."""
+    if name == "Default":
+        raise ValueError("The Default net class can't be deleted.")
+    pro, data = _load(path)
+    settings = data.get("net_settings") or {}
+    classes = settings.get("classes") or []
+    if not any(c.get("name") == name for c in classes):
+        names = ", ".join(str(c.get("name")) for c in classes)
+        raise ValueError(f"No net class {name!r}; there are: {names}.")
+    settings["classes"] = [c for c in classes if c.get("name") != name]
+    patterns = settings.get("netclass_patterns") or []
+    settings["netclass_patterns"] = [p for p in patterns if p.get("netclass") != name]
+    # Nets assigned one by one, as KiCad keeps them when importing old boards
+    assignments = settings.get("netclass_assignments")
+    if assignments:
+        settings["netclass_assignments"] = {
+            net: cls for net, cls in assignments.items() if cls != name}
+    _save(pro, data)
+    return {"deleted": name, "patterns": [p["pattern"] for p in patterns if p.get("netclass") == name]}
+
+
+def get_custom_rules(path: str) -> dict:
+    """The project's custom DRC rules: the file's text and a list of its rules."""
+    target = project_path(path).with_suffix(".kicad_dru")
+    if not target.exists():
+        _load(path)  # raises if there is no such project
+        return {"path": str(target), "exists": False, "text": "", "rules": []}
+    text = target.read_text(encoding="utf-8")
+    try:
+        nodes = parse(f"(rules\n{_without_comments(text)}\n)").find_all("rule")
+    except SexpParseError as e:
+        raise ValueError(f"{target} is not valid: {e}") from e
+    return {"path": str(target), "exists": True, "text": text,
+            "rules": [_describe_rule(node) for node in nodes]}
+
+
+def _without_comments(text: str) -> str:
+    """KiCad ignores lines in rules files that start with #."""
+    return "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+
+
+def _describe_rule(node: SexpList) -> dict:
+    rule = {"name": str(node.children[1]) if len(node.children) > 1 else ""}
+    for tag in ("condition", "layer", "severity"):
+        value = node.find_value(tag)
+        if value is not None:
+            rule[tag] = str(value)
+    rule["constraints"] = [
+        " ".join(str(c) if not isinstance(c, SexpList) else f"({' '.join(map(str, c.children))})"
+                 for c in constraint.children[1:])
+        for constraint in node.find_all("constraint")
+    ]
+    return rule
