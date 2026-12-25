@@ -40,7 +40,7 @@ def _find_pcbnew_python() -> str | None:
         try:
             result = subprocess.run(
                 [py, "-c", "import pcbnew; print('ok')"],
-                capture_output=True, text=True, timeout=10, env=env,
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10, env=env,
             )
             if result.returncode == 0 and "ok" in result.stdout:
                 _pcbnew_python_cache = py
@@ -66,7 +66,7 @@ def _run_pcbnew(script: str, timeout: int = 60) -> str:
     try:
         result = subprocess.run(
             [py, "-c", script],
-            capture_output=True, text=True, timeout=timeout, env=env,
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout, env=env,
         )
     except subprocess.TimeoutExpired as e:
         raise RuntimeError(f"pcbnew script timed out after {timeout} s.") from e
@@ -110,7 +110,7 @@ def _run_kicad_cli(
     try:
         result = subprocess.run(
             [cli, *args, str(input_path)],
-            capture_output=True, text=True, errors="replace", timeout=timeout,
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", timeout=timeout,
         )
     except subprocess.TimeoutExpired as e:
         raise RuntimeError(f"{action} timed out after {timeout:g} s on {input_path}.") from e
@@ -632,7 +632,7 @@ def run_freerouting(
         cmd += ["-inc", ",".join(ignore_net_classes)]
 
     env = {**os.environ, "DISPLAY": "", "WAYLAND_DISPLAY": ""}
-    result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
+    result = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout, env=env)
     if result.returncode != 0:
         output = result.stderr.strip() or result.stdout.strip()
         if "UnsupportedClassVersionError" in output:

@@ -89,8 +89,8 @@ def svg_to_png(svg_path: str, png_path: str, dpi: float, background: str = "#FFF
     Path(png_path).unlink(missing_ok=True)
     cmd = _converter_command(*converter, svg_path, png_path, dpi, background)
     try:
-        result = subprocess.run(cmd, capture_output=True, text=True, errors="replace",
-                                timeout=cli.EXPORT_TIMEOUT)
+        result = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                errors="replace", timeout=cli.EXPORT_TIMEOUT)
     except subprocess.TimeoutExpired as e:
         raise RuntimeError(f"{converter[0]} timed out converting {svg_path} to PNG.") from e
     if result.returncode != 0 or not Path(png_path).is_file():
