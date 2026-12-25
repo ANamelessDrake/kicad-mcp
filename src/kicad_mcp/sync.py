@@ -216,6 +216,11 @@ class _Sync:
                     {"ref": comp.ref, "reason": f"kept {match.footprint.children[1]}: {e}"})
             else:
                 match.changes["footprint"] = [str(match.footprint.children[1]), comp.footprint]
+                # Start from the old texts, so that changes to them are reported too
+                for name in ("Reference", "Value", *comp.fields):
+                    text = _property_text(match.footprint, name)
+                    if text is not None and name not in ("Footprint", _FILTERS):
+                        _set_property(fp, name, text)
                 match.footprint = fp
         match.changes.update(_apply_component(fp, comp))
 
@@ -536,14 +541,25 @@ def _set_link(fp: SexpList, tag: str, value: str) -> bool:
     return True
 
 
+def _property_nodes(fp: SexpList, name: str) -> list[SexpList]:
+    nodes = [p for p in fp.find_all("property") if len(p.children) > 2 and p.children[1] == name]
+    legacy = {"Reference": "reference", "Value": "value"}.get(name)  # KiCad 7 and older
+    return nodes + [
+        t for t in fp.find_all("fp_text") if len(t.children) > 2 and t.children[1] == legacy]
+
+
+def _property_text(fp: SexpList, name: str) -> str | None:
+    """A property's text, or None if the footprint doesn't have it."""
+    nodes = _property_nodes(fp, name)
+    return str(nodes[0].children[2]) if nodes else None
+
+
 def _set_property(fp: SexpList, name: str, value: str) -> str | None:
     """Set a property's text, adding it hidden if missing.
 
     Returns the previous text if it changed ("" for a new property), else None.
     """
-    nodes = [p for p in fp.find_all("property") if len(p.children) > 2 and p.children[1] == name]
-    legacy = {"Reference": "reference", "Value": "value"}.get(name)  # KiCad 7 and older
-    nodes += [t for t in fp.find_all("fp_text") if len(t.children) > 2 and t.children[1] == legacy]
+    nodes = _property_nodes(fp, name)
     if nodes:
         old = str(nodes[0].children[2])
         for node in nodes:

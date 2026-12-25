@@ -255,6 +255,14 @@ def test_leaving_a_layer_drops_its_copper(empty):
 
 
 @needs_pcbnew
+def test_filled_zones_leave_out_rule_areas(empty):
+    server.pcb_set_board_outline(empty, SQUARE)
+    server.pcb_add_zone(empty, "GND", "F.Cu", SQUARE)
+    server.pcb_add_keepout(empty, "*.Cu", SQUARE)
+    assert server.pcb_fill_zones(empty) == {"filled_zones": 1}
+
+
+@needs_pcbnew
 @needs_kicad_cli
 def test_keepout(empty):
     every = server.pcb_add_keepout(empty, "*.Cu", SQUARE, name="antenna")["uuid"]
