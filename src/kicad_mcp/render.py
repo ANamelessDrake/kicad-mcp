@@ -13,7 +13,8 @@ import tempfile
 from pathlib import Path
 
 from . import cli, pcb
-from .sexp_parser import SexpList, parse_file
+from .guard import BOARD, check_path
+from .sexp_parser import SexpList, load_design
 
 # KiCad's default editor background; its layer colors are chosen for it
 DARK_BACKGROUND = "#001023"
@@ -190,7 +191,7 @@ def _shape_points(shape: SexpList) -> list[tuple[float, float]]:
 def board_box(file_path: str) -> Box | None:
     """Bounding box (mm) of everything on Edge.Cuts, or None without an outline."""
     points: list[tuple[float, float]] = []
-    for node in parse_file(file_path).children:
+    for node in load_design(file_path, BOARD).children:
         if not isinstance(node, SexpList):
             continue
         if node.tag == "footprint":
@@ -288,8 +289,7 @@ def board_image(
     """
     _image_format(output_path)
     _check_dpi(dpi)
-    if not Path(file_path).is_file():
-        raise FileNotFoundError(f"File not found: {file_path}")
+    check_path(file_path, BOARD)
     names = (cli.resolve_layers(file_path, layers) if layers
              else [n for n in BOARD_IMAGE_LAYERS if n in cli.board_layers(file_path)])
     box = _check_region(region) if region else None
@@ -314,8 +314,7 @@ def board_pdf(file_path: str, output_path: str, layers: list[str] | None = None)
 
     kicad-cli decides the order: copper covers all other layers.
     """
-    if not Path(file_path).is_file():
-        raise FileNotFoundError(f"File not found: {file_path}")
+    check_path(file_path, BOARD)
     names = (cli.resolve_layers(file_path, layers) if layers
              else [n for n in BOARD_IMAGE_LAYERS if n in cli.board_layers(file_path)])
     Path(output_path).parent.mkdir(parents=True, exist_ok=True)

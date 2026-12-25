@@ -95,16 +95,18 @@ def _run_kicad_cli(
 ) -> str:
     """Run kicad-cli on input_path and return its stdout.
 
-    Raises FileNotFoundError if the input is missing and RuntimeError if
+    Raises if the input is missing or not the type of file this command is for
+    (sch: schematic, pcb: board), if output_path is a design file, and if
     kicad-cli is missing, fails, times out, or does not write output_path
     (some exporters exit with 0 without having written anything).
     """
     cli = _find_kicad_cli()
     if not cli:
         raise RuntimeError(f"{action} needs kicad-cli, which was not found. Install KiCad 8.")
-    if not Path(input_path).is_file():
-        raise FileNotFoundError(f"File not found: {input_path}")
+    check_path(input_path, SCHEMATIC if args[0] == "sch" else BOARD)
 
+    if output_path is not None:
+        check_output_path(output_path)
     out = Path(output_path) if output_path is not None else None
     before = _mtime(out)
     try:
@@ -119,6 +121,12 @@ def _run_kicad_cli(
     if out is not None and (_mtime(out) is None or _mtime(out) == before):
         raise RuntimeError(f"{action} wrote no output to {out}: {_process_output(result)}")
     return result.stdout
+
+
+def check_output_path(path: str | Path) -> None:
+    """Refuse to write an export over a design file."""
+    if Path(path).suffix.lower().startswith(".kicad_"):
+        raise ValueError(f"Refusing to write an export to a KiCad design file: {path}")
 
 
 def _mtime(path: Path | None) -> int | None:
@@ -276,8 +284,7 @@ def export_gerbers(
 
     Plots the fabrication layers, plus any extra_layers.
     """
-    if not Path(file_path).is_file():
-        raise FileNotFoundError(f"File not found: {file_path}")
+    check_path(file_path, BOARD)
     layers = resolve_layers(file_path, fabrication_layers(file_path) + list(extra_layers or ()))
 
     out = Path(output_dir)
@@ -349,6 +356,7 @@ def export_manufacturing(
 
     if fmt not in ("raw", *bom.FAB_FORMATS):
         raise ValueError(f"Unknown format {fmt!r}; use 'jlcpcb', 'pcbway' or 'raw'.")
+    check_path(file_path, BOARD)
 
     # Read the BOM first: a bad BOM should not leave half an export behind
     parts: list[bom.Part] = []

@@ -272,6 +272,26 @@ def test_board_pdf_and_3d(board4, tmp_path):
         assert out.read_bytes().startswith(magic)
 
 
+@needs_kicad_cli
+@needs_footprint_libs
+def test_exports_check_input_and_output_files(board4, tmp_path):
+    before = board4.read_bytes()
+    fixture = os.path.join(os.path.dirname(__file__), "fixtures", "simple.kicad_sch")
+    sch = shutil.copy(fixture, str(tmp_path / "s.kicad_sch"))
+    for call in (lambda: server.pcb_export_pdf(str(board4), str(board4)),
+                 lambda: server.schematic_export_pdf(sch, str(board4)),
+                 lambda: server.schematic_export_bom(sch, str(board4))):
+        with pytest.raises(ValueError, match="Refusing"):
+            call()
+    assert board4.read_bytes() == before
+    for call in (lambda: server.pcb_run_drc(sch), lambda: server.pcb_export_gerbers(sch, "x"),
+                 lambda: server.pcb_export_image(sch, "x.png"),
+                 lambda: server.schematic_run_erc(str(board4)),
+                 lambda: server.schematic_export_bom(str(board4), "x.csv")):
+        with pytest.raises(ValueError, match="Not a (board|schematic) file"):
+            call()
+
+
 def test_3d_format_is_validated(tmp_path):
     with pytest.raises(ValueError, match="step, vrml, glb"):
         cli.export_3d("b.kicad_pcb", "b.stl", "stl")

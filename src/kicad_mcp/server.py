@@ -672,6 +672,7 @@ def schematic_export_bom(
         raise ValueError(f"Unknown format {format!r}; use 'generic', 'jlcpcb' or 'pcbway'.")
     if format != "generic" and include_dnp:
         raise ValueError("include_dnp needs format 'generic': fab BOMs have no DNP column.")
+    cli.check_output_path(output_path)
     parts = cli.schematic_parts(file_path)
     if format == "generic":
         report = bom.write_generic_bom(parts, output_path, include_dnp)
