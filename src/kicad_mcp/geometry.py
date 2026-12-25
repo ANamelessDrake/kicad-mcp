@@ -45,6 +45,72 @@ def contains(polygon: list[XY], point: XY) -> bool:
     return inside
 
 
+def crosses(a: list[XY], b: list[XY]) -> bool:
+    """Tell whether the edges of two closed polygons cross or touch."""
+    def side(p: XY, q: XY, r: XY) -> float:
+        return (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
+
+    def between(p: XY, q: XY, r: XY) -> bool:
+        return min(p[0], q[0]) <= r[0] <= max(p[0], q[0]) and (
+            min(p[1], q[1]) <= r[1] <= max(p[1], q[1]))
+
+    for p, q in zip(a, a[1:] + a[:1]):
+        for r, s in zip(b, b[1:] + b[:1]):
+            d1, d2, d3, d4 = side(p, q, r), side(p, q, s), side(r, s, p), side(r, s, q)
+            if d1 * d2 < 0 and d3 * d4 < 0:
+                return True
+            touching = ((d1, p, q, r), (d2, p, q, s), (d3, r, s, p), (d4, r, s, q))
+            if any(d == 0 and between(u, v, w) for d, u, v, w in touching):
+                return True
+    return False
+
+
+def round_corners(corners: list[XY], radius: float) -> list[tuple[XY, ...]]:
+    """Return a closed polygon as (start, end) lines and (start, mid, end) corner arcs.
+
+    Raises ValueError if the radius doesn't fit between two corners.
+    """
+    corners = [p for p, before in zip(corners, corners[-1:] + corners[:-1]) if p != before]
+    if len(corners) < 3:
+        raise ValueError("An outline needs at least 3 different points.")
+    cuts = [_corner(a, b, c, radius) for a, b, c in
+            zip(corners[-1:] + corners[:-1], corners, corners[1:] + corners[:1])]
+    pieces: list[tuple[XY, ...]] = []
+    for i, (a, b) in enumerate(zip(corners, corners[1:] + corners[:1])):
+        after = cuts[(i + 1) % len(cuts)]
+        used, length = cuts[i][0] + after[0], math.dist(a, b)
+        if used > length + 1e-6:
+            raise ValueError(
+                f"corner_radius {radius:g} mm is too large for the {length:g} mm edge from "
+                f"({a[0]:g}, {a[1]:g}) to ({b[0]:g}, {b[1]:g}); at most about "
+                f"{radius * length / used:.3g} mm fits.")
+        if len(cuts[i][1]) == 3:
+            pieces.append(cuts[i][1])
+        if math.dist(cuts[i][1][-1], after[1][0]) > 1e-6:
+            pieces.append((cuts[i][1][-1], after[1][0]))
+    return pieces
+
+
+def _corner(a: XY, b: XY, c: XY, radius: float) -> tuple[float, tuple[XY, ...]]:
+    """Return how much of each edge rounding corner b uses up, and the arc's three points."""
+    u = (a[0] - b[0]) / math.dist(a, b), (a[1] - b[1]) / math.dist(a, b)
+    v = (c[0] - b[0]) / math.dist(c, b), (c[1] - b[1]) / math.dist(c, b)
+    half = math.atan2(abs(u[0] * v[1] - u[1] * v[0]), u[0] * v[0] + u[1] * v[1]) / 2
+    if not radius or half > math.pi / 2 - 1e-6:  # sharp, or not a corner at all
+        return 0.0, (b,)
+    if half < 1e-6:
+        raise ValueError(f"The outline turns back on itself at ({b[0]:g}, {b[1]:g}).")
+    cut = radius / math.tan(half)
+    middle = radius / math.sin(half) - radius  # from the corner to the middle of the arc
+    along = (u[0] + v[0], u[1] + v[1])
+    size = math.hypot(*along)
+
+    def point(direction: XY, distance: float) -> XY:
+        return (round(b[0] + direction[0] * distance, 6), round(b[1] + direction[1] * distance, 6))
+
+    return cut, (point(u, cut), point((along[0] / size, along[1] / size), middle), point(v, cut))
+
+
 # ── Arcs and curves ─────────────────────────────────────────────────────────
 
 

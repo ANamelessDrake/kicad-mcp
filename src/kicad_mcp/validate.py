@@ -6,8 +6,9 @@ accepts other impossible values, so these are rejected before writing.
 
 from __future__ import annotations
 
+import contextlib
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from typing import Any
 
 # KiCad stores coordinates as 32-bit integers, 1 nm units on boards and 100 nm
@@ -97,3 +98,26 @@ def right_angle(rotation: Any) -> int:
     if angle not in (0, 90, 180, 270):
         raise ValueError(f"rotation must be a multiple of 90 degrees, not {rotation}.")
     return int(angle)
+
+
+def entries(values: Any, what: str, allowed: set[str]) -> list[dict[str, Any]]:
+    """Return a list of objects as dicts, checking that they hold no misspelled keys."""
+    if isinstance(values, (str, Mapping)) or not values:
+        raise ValueError(f"Give a list of at least one {what}.")
+    for i, entry in enumerate(values):
+        with numbered(what, i):
+            if not isinstance(entry, Mapping):
+                raise ValueError(f"expected an object, got {entry!r}.")
+            if unknown := set(entry) - allowed:
+                raise ValueError(
+                    f"unknown keys {sorted(unknown)}; use {', '.join(sorted(allowed))}.")
+    return [dict(entry) for entry in values]
+
+
+@contextlib.contextmanager
+def numbered(what: str, index: int) -> Iterator[None]:
+    """Name the entry being handled in any ValueError raised inside the block."""
+    try:
+        yield
+    except ValueError as e:
+        raise ValueError(f"{what.capitalize()} {index}: {e}") from e

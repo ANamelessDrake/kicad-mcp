@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from kicad_mcp import board_read, board_repair, cli, guard, pcb, project, schematic
+from kicad_mcp import board_edit, board_queries, board_read, board_repair, cli, guard, pcb, project, schematic
 from kicad_mcp.sexp_parser import parse_file
 from tests.conftest import needs_footprint_libs, needs_pcbnew, needs_symbol_libs
 
@@ -79,6 +79,21 @@ BOARD_EDITS = {
     "delete_footprints_batch": lambda p: pcb.delete_footprints_batch(p, ["R1"]),
     "delete_elements_batch": lambda p: pcb.delete_elements_batch(p, ["x"]),
     "autoroute": lambda p: pcb.autoroute(p, strategy="simple"),
+    "add_traces": lambda p: board_edit.add_traces(
+        p, [{"net_name": "GND", "layer": "F.Cu", "width": 0.2, "points": SQUARE}]),
+    "add_vias": lambda p: board_edit.add_vias(p, [{"net_name": "GND", "x": 1, "y": 1}]),
+    "move_footprints": lambda p: board_edit.move_footprints(p, [{"reference": "R1", "x": 1}]),
+    "set_footprint_flags": lambda p: board_edit.set_footprint_flags(p, ["R1"], dnp=True),
+    "add_keepout": lambda p: board_edit.add_keepout(p, "F.Cu", SQUARE),
+    "update_zone": lambda p: board_edit.update_zone(p, "x", name="n"),
+    "add_text": lambda p: board_edit.add_text(p, "t", 1, 1),
+    "add_graphic": lambda p: board_edit.add_graphic(p, "polygon", "F.SilkS", points=SQUARE),
+    "add_board_cutouts": lambda p: board_edit.add_board_cutouts(p, [{"circle": [1, 1, 1]}]),
+    "add_stitching_vias": lambda p: board_edit.add_stitching_vias(p, "x"),
+    "footprint_details": lambda p: board_queries.footprint_details(p, "R1"),
+    "net_details": lambda p: board_queries.net_details(p, "GND"),
+    "statistics": board_queries.statistics,
+    "check_placement": board_queries.check_placement,
     "repair_uuids": board_repair.repair_uuids,
     "read_board": board_read.read_board,
     "list_footprints": board_read.list_footprints,

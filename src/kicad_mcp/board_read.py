@@ -54,7 +54,7 @@ def _read_tree(root: SexpList) -> PCBData:
         if not isinstance(node, SexpList):
             continue
         if node.tag == "footprint" and len(node.children) >= 2:
-            data.footprints.append(_footprint(node))
+            data.footprints.append(read_footprint(node))
         elif node.tag in ("segment", "arc"):
             data.traces.append(_trace(node, nets))
         elif node.tag == "via":
@@ -82,7 +82,7 @@ def _net_number(node: SexpList) -> int:
     return int(items.number(node, "net") or 0)
 
 
-def _footprint(node: SexpList) -> FootprintInstance:
+def read_footprint(node: SexpList) -> FootprintInstance:
     at = node.find("at")
     position, rotation = _position(node), items.at_angle(at)
     attributes = items.words(node.find("attr"))
@@ -268,7 +268,7 @@ def read_board(
     data = read_pcb(file_path)
     layer = _known_layer(data, layer)
     if net is not None:
-        _require_known(net, [n.name for n in data.nets], "net")
+        require_known(net, [n.name for n in data.nets], "net")
 
     result: dict[str, Any] = {"thickness": data.thickness}
     for section in wanted:
@@ -276,7 +276,7 @@ def read_board(
         keep = _FILTERS.get(section)
         if keep:
             found = [item for item in found if keep(item, box, layer, net, refs)]
-        result[section] = [_plain(item) for item in found]
+        result[section] = [plain(item) for item in found]
     if refs is not None:
         known = {fp.reference for fp in data.footprints}
         result["refs_not_found"] = [ref for ref in refs if ref not in known]
@@ -296,7 +296,7 @@ def list_footprints(
     data = read_pcb(file_path)
     layer = _known_layer(data, layer)
     if net is not None:
-        _require_known(net, [n.name for n in data.nets], "net")
+        require_known(net, [n.name for n in data.nets], "net")
     uses = Counter(fp.reference for fp in data.footprints)
     result = []
     for fp in sorted(data.footprints, key=lambda fp: _natural(fp.reference)):
@@ -368,7 +368,7 @@ def _known_layer(data: PCBData, layer: str | None) -> str | None:
     return items.match_layers(enabled, [layer])[0]
 
 
-def _require_known(name: str, known: list[str], what: str) -> None:
+def require_known(name: str, known: list[str], what: str) -> None:
     if name not in known:
         close = difflib.get_close_matches(name, known, n=5, cutoff=0.4)
         close = close or [k for k in known if name.lower() in k.lower()][:5]
@@ -443,10 +443,10 @@ _FILTERS: dict[str, Callable[..., bool]] = {
 _OPTIONAL = frozenset({"attributes", "holes", "name", "justify", "user_name"})
 
 
-def _plain(item: Any) -> Any:
+def plain(item: Any) -> Any:
     """Convert a dataclass to plain values, without unset fields and false flags."""
     if isinstance(item, list):
-        return [_plain(value) for value in item]
+        return [plain(value) for value in item]
     if not dataclasses.is_dataclass(item):
         return item
     result = {}
@@ -461,5 +461,5 @@ def _plain(item: Any) -> Any:
                 max(p.x for p in value), max(p.y for p in value),
             ]
             continue
-        result[f.name] = _plain(value)
+        result[f.name] = plain(value)
     return result
