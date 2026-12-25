@@ -6,12 +6,14 @@ by manipulating their S-expression representation.
 
 from __future__ import annotations
 
+import importlib
 import logging
 import math
 import re
 import uuid
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 from . import board_items, guard, library, libtables, validate
 from .board_items import (
@@ -22,8 +24,7 @@ from .board_items import (
     xy as _xy,
 )
 from .board_read import read_pcb  # noqa: F401 (part of this module's API)
-from .geometry import to_board as _pad_absolute_position
-from .geometry import to_board as _pad_absolute_position
+from .geometry import arc_ends, to_board as _pad_absolute_position
 from .guard import BOARD, edits
 from .sexp_parser import (
     QuotedString,
@@ -31,7 +32,6 @@ from .sexp_parser import (
     escape_sexp_string as esc,
     load_design,
     parse,
-    parse_file,
     write_file,
 )
 
@@ -380,7 +380,27 @@ def _load_footprint_from_disk(
         c for c in fp_root.children
         if not (isinstance(c, SexpList) and c.tag in _LIBRARY_ONLY_TAGS)
     ]
+    _convert_legacy_arcs(fp_root)
     return fp_root
+
+
+def _convert_legacy_arcs(node: SexpList) -> None:
+    """Rewrite arcs from libraries of KiCad 5 and older, in place.
+
+    They have the centre as "start", the first point as "end" and an angle.
+    KiCad only accepts that in old files: one such arc makes a board unloadable.
+    """
+    for child in node.children:
+        if not isinstance(child, SexpList):
+            continue
+        if child.tag not in ("fp_arc", "gr_arc") or child.find("angle") is None:
+            _convert_legacy_arcs(child)
+            continue
+        points = [SexpList([tag, *point]) for tag, point in
+                  zip(("start", "mid", "end"), arc_ends(child))]
+        child.children = [child.children[0], *points, *(
+            c for c in child.children[1:]
+            if not (isinstance(c, SexpList) and c.tag in ("start", "end", "angle")))]
 
 
 def _place_footprint_in_root(
@@ -905,83 +925,6 @@ def place_footprint_array(
 # ── Autorouting ─────────────────────────────────────────────────────────────
 
 
-@edits(BOARD, via_pcbnew=True)
-def autoroute(
-    file_path: str,
-    freerouting_jar: str | None = None,
-    timeout: int = 300,
-    strategy: str = "freerouting",
-    max_passes: int = 20,
-    ignore_net_classes: list[str] | None = None,
-) -> dict:
-    """Route a PCB.
-
-    Strategies:
-    - "freerouting" (default): Freerouting (requires pcbnew + Java). "auto"
-      is accepted as an alias. Failures are raised, never silently replaced
-      by the simple router.
-    - "simple": naive L-shaped routing with no obstacle avoidance; a
-      starting point that needs DRC and manual cleanup.
-
-    Returns dict with status and details.
-    """
-    validate.count(max_passes, "max_passes")
-    validate.count(timeout, "timeout")
-
-    if strategy in ("freerouting", "auto"):
-        try:
-            return _autoroute_freerouting(file_path, freerouting_jar, timeout,
-                                          max_passes, ignore_net_classes)
-        except RuntimeError as e:
-            raise RuntimeError(
-                f"Freerouting failed: {e} The board was not modified. "
-                "Fix the issue above, or use strategy='simple' for rough L-shaped routing."
-            ) from e
-    if strategy == "simple":
-        return _autoroute_simple(file_path)
-    raise ValueError(f"Unknown strategy {strategy!r}; use 'freerouting' or 'simple'.")
-
-
-def _autoroute_freerouting(
-    file_path: str,
-    freerouting_jar: str | None,
-    timeout: int,
-    max_passes: int = 20,
-    ignore_net_classes: list[str] | None = None,
-) -> dict:
-    """Route using Freerouting (requires pcbnew Python module + Java).
-
-    The DSN is exported from a copy of the board without copper zones: KiCad
-    exports zones as Specctra planes, which Freerouting treats as obstacles
-    for every other net. The routed session is imported into the real board,
-    whose zones are left in place (refill them afterwards).
-    """
-    import shutil
-    import tempfile
-    from . import cli as kicad_cli
-
-    src = Path(file_path)
-    with tempfile.TemporaryDirectory() as tmp_dir:
-        tmp = Path(tmp_dir)
-        copy = tmp / src.name
-        for sibling in (src, src.with_suffix(".kicad_pro"), src.with_suffix(".kicad_dru"),
-                        src.parent / "fp-lib-table"):
-            if sibling.exists():
-                shutil.copy2(sibling, tmp / sibling.name)
-        root = parse_file(str(copy))
-        root.children = [c for c in root.children if not (isinstance(c, SexpList) and c.tag == "zone")]
-        write_file(str(copy), root)
-
-        dsn_path = str(tmp / "board.dsn")
-        ses_path = str(tmp / "board.ses")
-        kicad_cli.export_dsn(str(copy), dsn_path)
-        kicad_cli.run_freerouting(dsn_path, ses_path, freerouting_jar, timeout,
-                                  max_passes, ignore_net_classes)
-        kicad_cli.import_ses(file_path, ses_path)
-
-    return {"status": "success", "method": "freerouting", "file": file_path}
-
-
 _POWER_NETS = {"GND", "+3V3", "+3.3V", "+5V", "+12V", "VCC", "VDD", "VBUS"}
 _POWER_TRACE_WIDTH = 0.4
 _SIGNAL_TRACE_WIDTH = 0.25
@@ -1134,7 +1077,7 @@ def _autoroute_simple(file_path: str) -> dict:
         write_file(file_path, root)
 
     return {
-        "status": "success",
+        "status": "incomplete" if unrouted else "success",
         "method": "simple",
         "traces_added": traces_added,
         "vias_added": vias_added,
@@ -1290,141 +1233,17 @@ def delete_elements_batch(
     return [node is not None for node in found]
 
 
-# ── Schematic sync ──────────────────────────────────────────────────────────
+# ── Moved to their own modules ──────────────────────────────────────────────
 
 
-def sync_from_schematic(schematic_path: str, pcb_path: str) -> dict:
-    """Update a PCB from its schematic: nets, missing footprints, pad nets.
-
-    Exports a netlist with kicad-cli. If that fails, falls back to reading
-    the schematic directly, which can add footprints but can't compute pad
-    nets; the result says so in "netlist_source" and "warnings".
-    Reads and writes the board once, with both files locked throughout.
-    """
-    guard.check_path(schematic_path, guard.SCHEMATIC)
-    guard.check_path(pcb_path, BOARD, create=True)
-    with guard.file_lock(schematic_path, pcb_path, operation="sync_from_schematic"):
-        return _sync_from_schematic(schematic_path, pcb_path)
+_MOVED = {
+    "sync_from_schematic": "sync",
+    "autoroute": "routing",
+}
 
 
-def _sync_from_schematic(schematic_path: str, pcb_path: str) -> dict:
-    import tempfile
-    import xml.etree.ElementTree as ET
-
-    from . import cli, schematic
-
-    components: list[dict] = []  # {ref, value, footprint}
-    pin_nets: dict[tuple[str, str], str] = {}  # (ref, pin) -> net_name
-    net_names: set[str] = set()
-    warnings: list[str] = []
-    netlist_source = "kicad-cli"
-
-    with tempfile.TemporaryDirectory() as tmp_dir:
-        netlist_path = str(Path(tmp_dir) / "netlist.xml")
-        try:
-            # XML format includes connected power nets (+3V3, +5V, etc.)
-            cli.export_netlist(schematic_path, netlist_path, fmt="kicadxml")
-            root_xml = ET.parse(netlist_path).getroot()
-        except (RuntimeError, OSError, ET.ParseError) as e:
-            root_xml = None
-            netlist_source = "schematic"
-            warnings.append(
-                f"kicad-cli netlist export failed ({e}); pad nets were not updated."
-            )
-            logger.warning("sync: netlist export failed, falling back to schematic parse: %s", e)
-
-    sch_data = schematic.read_schematic(schematic_path)
-
-    if root_xml is not None:
-        for comp in root_xml.iter("comp"):
-            ref = comp.get("ref", "")
-            if not ref or ref.startswith("#"):
-                continue
-            value_el = comp.find("value")
-            fp_el = comp.find("footprint")
-            components.append({
-                "ref": ref,
-                "value": value_el.text if value_el is not None and value_el.text else "",
-                "footprint": fp_el.text if fp_el is not None and fp_el.text else "",
-            })
-        for net_el in root_xml.iter("net"):
-            name = net_el.get("name", "")
-            if not name:
-                continue
-            net_names.add(name)
-            for node in net_el.findall("node"):
-                ref = node.get("ref", "")
-                pin = node.get("pin", "")
-                if ref and pin:
-                    pin_nets[(ref, pin)] = name
-    else:
-        seen: set[str] = set()
-        for sym in sch_data.symbols:
-            ref = sym.reference
-            if ref and not ref.startswith("#") and "?" not in ref and ref not in seen:
-                seen.add(ref)
-                components.append({"ref": ref, "value": sym.value, "footprint": sym.footprint})
-
-    # The netlist omits unconnected power nets (e.g. GND before any wires),
-    # but they should still be declared in the PCB.
-    for sym in sch_data.symbols:
-        if sym.lib_id.startswith("power:") and sym.value and sym.lib_id != "power:PWR_FLAG":
-            net_names.add(sym.value)
-
-    root = _load_or_create(pcb_path)
-
-    added_nets: list[str] = []
-    for name in sorted(net_names):
-        if _ensure_net_tracked(root, name)[1]:
-            added_nets.append(name)
-
-    existing_refs = {_get_fp_reference(fp) for fp in root.find_all("footprint")}
-    added_fps: list[str] = []
-    skipped: list[dict] = []
-    x_offset = 50.0
-    for comp in components:
-        if comp["ref"] in existing_refs:
-            continue
-        if not comp["footprint"]:
-            skipped.append({"ref": comp["ref"], "reason": "no footprint assigned"})
-            continue
-        try:
-            _place_footprint_in_root(
-                root, comp["footprint"], comp["ref"], comp["value"], x_offset, 50, 0, "F.Cu",
-                project_dir=Path(pcb_path).parent,
-            )
-        except ValueError as e:
-            skipped.append({"ref": comp["ref"], "reason": str(e)})
-            continue
-        existing_refs.add(comp["ref"])
-        added_fps.append(comp["ref"])
-        x_offset += 10.0
-
-    updated_pads = 0
-    for fp_node in root.find_all("footprint"):
-        fp_ref = _get_fp_reference(fp_node)
-        if not fp_ref:
-            continue
-        for pad_node in fp_node.find_all("pad"):
-            if len(pad_node.children) < 2:
-                continue
-            target_net = pin_nets.get((fp_ref, str(pad_node.children[1])))
-            if target_net is None:
-                continue
-            _set_pad_net(pad_node, _ensure_net(root, target_net), target_net)
-            updated_pads += 1
-
-    write_file(pcb_path, root)
-
-    result = {
-        "added_nets": added_nets,
-        "added_footprints": added_fps,
-        "skipped_footprints": skipped,
-        "updated_pads": updated_pads,
-        "total_components": len(components),
-        "total_pin_net_mappings": len(pin_nets),
-        "netlist_source": netlist_source,
-    }
-    if warnings:
-        result["warnings"] = warnings
-    return result
+def __getattr__(name: str) -> Any:
+    """Keep functions importable from here that now live in modules importing this one."""
+    if name in _MOVED:
+        return getattr(importlib.import_module(f".{_MOVED[name]}", __package__), name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

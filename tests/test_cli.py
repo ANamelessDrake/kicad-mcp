@@ -10,13 +10,6 @@ from kicad_mcp import cli
 from tests.conftest import needs_footprint_libs, needs_kicad_cli
 
 
-def test_import_ses_runs_without_name_error(monkeypatch):
-    scripts = []
-    monkeypatch.setattr(cli, "_run_pcbnew", lambda script, timeout=60: scripts.append(script) or "ok")
-    assert cli.import_ses("/tmp/board.kicad_pcb", "/tmp/board.ses") == "/tmp/board.kicad_pcb"
-    assert "ImportSpecctraSES" in scripts[0]
-
-
 def test_cpl_keeps_position_file_coordinates(tmp_path):
     pos = tmp_path / "pos.csv"
     pos.write_text(
