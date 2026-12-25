@@ -15,8 +15,8 @@ from pathlib import Path
 from mcp.server.fastmcp import Image
 
 from . import (
-    bom, checks, cli, jlcpcb, libinfo, library, libtables, netlist, pcb, project, render,
-    schematic,
+    autowire, bom, checks, cli, jlcpcb, libinfo, library, libtables, netlist, netquery, pcb,
+    project, render, schematic, sheet_items, sheets,
 )
 from .threaded_mcp import ThreadedFastMCP
 
@@ -95,6 +95,7 @@ def schematic_place_symbol(
     y: float,
     rotation: float = 0,
     unit: int = 1,
+    mirror: str | None = None,
 ) -> dict:
     """Place a component symbol in the schematic.
 
@@ -109,6 +110,8 @@ def schematic_place_symbol(
         rotation: Counterclockwise rotation, a multiple of 90 degrees (default 0).
         unit: Unit to place for multi-unit parts (e.g. 2 for the second op-amp
               of an LM358). Place each unit with the same reference.
+        mirror: "x" to flip it top to bottom or "y" left to right, after the
+              rotation (default: not mirrored).
 
     Pins that land on a wire are connected to it. In a sheet that the design
     uses more than once, the reference goes to the first use and each other use
@@ -124,12 +127,32 @@ def schematic_place_symbol(
     logger.info("schematic_place_symbol: %s %s at (%s,%s)", lib_id, reference, x, y)
     result = schematic.place_symbols(file_path, [{
         "lib_id": lib_id, "reference": reference, "value": value, "footprint": footprint,
-        "x": x, "y": y, "rotation": rotation, "unit": unit,
+        "x": x, "y": y, "rotation": rotation, "unit": unit, "mirror": mirror,
     }])
     uuid = result.pop("uuids")[0]
     if "references" in result:
         result["references"] = result["references"][uuid]
     return {"uuid": uuid, **result}
+
+
+@mcp.tool()
+def schematic_place_symbols(file_path: str, symbols: list[dict]) -> dict:
+    """Place several component symbols in one operation (one file read/write cycle).
+
+    Args:
+        file_path: Path to the .kicad_sch file (created if it doesn't exist).
+        symbols: List of dicts with lib_id, reference, x and y, and optionally
+            value (default: the library's), footprint, rotation, unit and mirror,
+            as for schematic_place_symbol. Positions snap to the 1.27 mm grid.
+
+    Places nothing if any of them fails, for the reasons schematic_place_symbol
+    gives.
+
+    Returns {uuids}, plus "references" ({uuid: {sheet: reference}}) in a sheet the
+    design uses more than once, and "junctions_added" if pins landed on wires.
+    """
+    logger.info("schematic_place_symbols: %d symbols", len(symbols))
+    return schematic.place_symbols(file_path, symbols)
 
 
 @mcp.tool()
@@ -157,6 +180,122 @@ def schematic_add_wire(
     result = schematic.add_wires(file_path, [points], snap)
     uuids = result.pop("wires")[0]
     return {"uuid": uuids[-1], "uuids": uuids, **result}
+
+
+@mcp.tool()
+def schematic_add_wires(
+    file_path: str, wires: list[list[list[float]]], snap: bool = True
+) -> dict:
+    """Add several wires in one operation (one file read/write cycle).
+
+    They connect to each other and to what is there as in schematic_add_wire.
+
+    Args:
+        file_path: Path to the .kicad_sch file.
+        wires: One list of [x, y] points in mm per wire.
+        snap: Snap coordinates to the 1.27 mm grid (default true). Pass false
+              when targeting off-grid pins reported by schematic_get_pin_positions.
+
+    Returns {wires: [segment uuids of each], pins: every pin that lies on them},
+    plus "junctions_added" and "open_ends" if there are any.
+    """
+    logger.info("schematic_add_wires: %d wires", len(wires))
+    return schematic.add_wires(file_path, wires, snap)
+
+
+@mcp.tool()
+def schematic_move_wire(
+    file_path: str, uuid: str, points: list[list[float]], snap: bool = True
+) -> dict:
+    """Redraw one wire segment along new points.
+
+    Only that segment changes: wires and pins attached to its old ends stay
+    where they are. It connects at the new place as in schematic_add_wire.
+
+    Args:
+        file_path: Path to the .kicad_sch file.
+        uuid: UUID of the segment (see schematic_read).
+        points: New [x, y] points in mm, two or more.
+        snap: Snap coordinates to the 1.27 mm grid (default true).
+
+    Returns {moved}, false if there is no such wire, with uuids, pins (every pin
+    on the new wire) and, if there are any, "open_ends" (wire ends that touch
+    nothing, at the old or new place), "junctions_added" and "junctions_removed".
+    """
+    return sheet_items.move_wire(file_path, uuid, points, snap)
+
+
+@mcp.tool()
+def schematic_connect_pins(
+    file_path: str, ref1: str, pin1: str, ref2: str, pin2: str
+) -> dict:
+    """Draw a wire between two pins that touches no other pin, wire end or label.
+
+    Finds a path of horizontal and vertical parts around symbols and sheets. It
+    may cross other wires, which does not connect to them. To join a pin to a net
+    that already has a wire, use schematic_add_wire or a label.
+
+    Args:
+        file_path: Path to the .kicad_sch file.
+        ref1: Reference of the first symbol, on this sheet.
+        pin1: Its pin number, or pin name if only one pin has it.
+        ref2: Reference of the second symbol.
+        pin2: Its pin number or name.
+
+    Returns {connected: true, points, uuids}, both empty if wires already join the
+    pins. If there is no clear path nothing is
+    drawn and it returns {connected: false, reason, suggested_labels: [{x, y,
+    rotation}]}: put a label of the same name at both with schematic_add_labels.
+    """
+    return autowire.connect_pins(file_path, ref1, pin1, ref2, pin2)
+
+
+@mcp.tool()
+def schematic_get_net(
+    file_path: str, reference: str | None = None, pin: str | None = None,
+    x: float | None = None, y: float | None = None,
+) -> dict:
+    """Find which net a pin or a position is on, and the net's other pins.
+
+    The answer comes from kicad-cli's netlist of the whole design, so it follows
+    labels, power symbols and sheet pins. Give reference and pin, or x and y.
+
+    Args:
+        file_path: Path to the .kicad_sch file.
+        reference: Reference of a symbol on this sheet.
+        pin: Its pin number, or pin name if only one pin has it.
+        x: X position in mm of a point on a wire, pin or label (not snapped).
+        y: Y position in mm.
+
+    Returns {net, pins: [{ref, pin, function}]} for a pin; net is null if it is not
+    connected. For a position returns {nets: [{sheet, net, pins}]}: one per wire
+    where wires cross unconnected, and one per use of a reused sheet. Power symbols
+    are not listed as pins. Fails if nothing is at the position.
+    """
+    if (reference is None) != (pin is None) or (x is None) != (y is None) or (
+        (reference is None) == (x is None)
+    ):
+        raise ValueError("Give either reference and pin, or x and y.")
+    if reference is not None:
+        return netquery.net_of_pin(file_path, reference, pin)
+    return netquery.net_at_point(file_path, x, y)
+
+
+@mcp.tool()
+def schematic_unconnected_pins(file_path: str, whole_design: bool = True) -> dict:
+    """List pins that connect to nothing, from kicad-cli's netlist.
+
+    Args:
+        file_path: Path to the .kicad_sch file.
+        whole_design: Include the design's other sheets (default true); false for
+            this file only.
+
+    Returns {unconnected: [{ref, pin, function, type, sheet, file, x, y}],
+    single_pin_nets: [...]}. single_pin_nets are pins alone on a net that has a
+    name, such as a label used only once; they also have "net". Pins with a
+    no-connect flag are left out.
+    """
+    return netquery.unconnected_pins(file_path, whole_design)
 
 
 @mcp.tool()
@@ -262,6 +401,174 @@ def schematic_add_global_label(
     """
     uuid = schematic.add_global_label(file_path, name, x, y, rotation, snap, shape)
     return {"uuid": uuid}
+
+
+@mcp.tool()
+def schematic_add_hierarchical_label(
+    file_path: str, name: str, x: float, y: float, rotation: float = 0,
+    shape: str = "input", snap: bool = True,
+) -> dict:
+    """Add a hierarchical label: connects a net to the sheet pin of that name.
+
+    The parent sheet needs a pin with the same name; see schematic_add_sheet_pins.
+
+    Args:
+        file_path: Path to the .kicad_sch file of the sub-sheet.
+        name: Label text, the same as the sheet pin's name.
+        x: X position in mm.
+        y: Y position in mm.
+        rotation: Direction the text extends from the point: 0 right, 90 up,
+            180 left, 270 down.
+        shape: "input", "output", "bidirectional", "tri_state" or "passive".
+        snap: Snap coordinates to the 1.27 mm grid (default true).
+
+    Returns the UUID of the label.
+    """
+    uuid = sheet_items.add_hierarchical_label(file_path, name, x, y, rotation, shape, snap)
+    return {"uuid": uuid}
+
+
+@mcp.tool()
+def schematic_move_label(
+    file_path: str, uuid: str, x: float | None = None, y: float | None = None,
+    rotation: float | None = None, snap: bool = True,
+) -> dict:
+    """Move and/or rotate a local, global or hierarchical label.
+
+    Args:
+        file_path: Path to the .kicad_sch file.
+        uuid: UUID of the label (see schematic_read).
+        x: New X position in mm (default: keep).
+        y: New Y position in mm (default: keep).
+        rotation: Direction the text extends from the point: 0 right, 90 up,
+            180 left, 270 down (default: keep).
+        snap: Snap x and y to the 1.27 mm grid (default true).
+
+    Returns {moved}, false if there is no such label, plus "open_ends" if the end
+    of a wire now touches nothing at the old position.
+    """
+    return sheet_items.move_label(file_path, uuid, x, y, rotation, snap)
+
+
+@mcp.tool()
+def schematic_add_sheet(
+    file_path: str, name: str, sheet_file: str, x: float, y: float,
+    width: float = 25.4, height: float | None = None, pins: list[dict] | None = None,
+) -> dict:
+    """Add a sheet symbol for another schematic file, creating that file if needed.
+
+    Use the same sheet_file again to reuse a circuit: parts in it get separate
+    references for each use.
+
+    Args:
+        file_path: Path to the parent .kicad_sch file.
+        name: Sheet name, unique in the parent.
+        sheet_file: The sub-sheet's .kicad_sch, relative to the parent's folder.
+        x: X position in mm of the top left corner (snapped to 1.27 mm).
+        y: Y position in mm of the top left corner (snapped to 1.27 mm).
+        width: Width in mm (default 25.4).
+        height: Height in mm (default: what the pins need, at least 12.7).
+        pins: List of dicts with name and optionally shape ("input", default,
+            "output", "bidirectional", "tri_state", "passive"), side ("left",
+            default, "right", "top", "bottom") and offset (mm from the top or left
+            corner; default the next free place). If omitted, one pin for each
+            hierarchical label of an existing file, inputs left and others right.
+
+    A file created here gets a hierarchical label for each pin. Fails if the sheet
+    would contain itself.
+
+    Returns {uuid, file, created_file, pins: [{name, uuid, x, y}]}, plus, if there
+    are any, "references" ({prefix: [new references]} given to parts already in the
+    file), "pins_without_label", "labels_without_pin" and "junctions_added".
+    """
+    logger.info("schematic_add_sheet: %s (%s)", name, sheet_file)
+    return sheets.add_sheet(file_path, name, sheet_file, x, y, width, height, pins)
+
+
+@mcp.tool()
+def schematic_add_sheet_pins(
+    file_path: str, sheet: str, pins: list[dict] | None = None
+) -> dict:
+    """Add pins to a sheet symbol, to connect to the hierarchical labels inside it.
+
+    Args:
+        file_path: Path to the .kicad_sch file that holds the sheet symbol.
+        sheet: The sheet's name or UUID.
+        pins: As for schematic_add_sheet. If omitted, one for every hierarchical
+            label in the sheet's file that has no pin yet.
+
+    Returns {pins: [{name, uuid, x, y}]}, plus "pins_without_label" and
+    "labels_without_pin" if the two don't match.
+    """
+    return sheets.add_sheet_pins(file_path, sheet, pins)
+
+
+@mcp.tool()
+def schematic_add_text(
+    file_path: str, text: str, x: float, y: float, rotation: float = 0, size: float = 1.27
+) -> dict:
+    """Add a text note to the schematic. It has no electrical meaning.
+
+    Args:
+        file_path: Path to the .kicad_sch file.
+        text: The text; may have several lines.
+        x: X position in mm of the text's bottom left corner.
+        y: Y position in mm of the text's bottom left corner.
+        rotation: Counterclockwise rotation, a multiple of 90 degrees (default 0).
+        size: Text height in mm (default 1.27).
+
+    Returns the UUID of the text.
+    """
+    return {"uuid": sheet_items.add_text(file_path, text, x, y, rotation, size)}
+
+
+@mcp.tool()
+def schematic_set_title_block(
+    file_path: str, title: str | None = None, date: str | None = None, rev: str | None = None,
+    company: str | None = None, comments: dict[str, str] | None = None,
+) -> dict:
+    """Change the title block of one sheet. Each schematic file has its own.
+
+    Args:
+        file_path: Path to the .kicad_sch file.
+        title: Title. As for every field: omit to keep it, "" to remove it.
+        date: Date, as text.
+        rev: Revision.
+        company: Company.
+        comments: Comment number, "1" to "9", to text.
+
+    Returns {title_block} with every field now set.
+    """
+    return {"title_block": sheet_items.set_title_block(
+        file_path, title, date, rev, company, comments)}
+
+
+@mcp.tool()
+def schematic_set_symbol_flags(
+    file_path: str, reference: str, dnp: bool | None = None, in_bom: bool | None = None,
+    on_board: bool | None = None, exclude_from_sim: bool | None = None,
+) -> dict:
+    """Set whether a part is fitted, in the BOM, on the board and simulated.
+
+    Applies to all units of the part, on other sheets too.
+
+    Args:
+        file_path: Path to the .kicad_sch file.
+        reference: Reference designator (e.g., "R1").
+        dnp: True for "do not populate".
+        in_bom: False to leave it out of the bill of materials.
+        on_board: False to leave it out of the board.
+        exclude_from_sim: True to leave it out of simulation.
+
+    Omitted flags stay as they are.
+
+    Returns {updated, units} or {updated: false, error}, plus "files" if other
+    sheets changed, and "also_affects" with the references of the same symbol in
+    other uses of a reused sheet: they share its flags.
+    """
+    return schematic.set_part_flags(
+        file_path, reference, dnp=dnp, in_bom=in_bom, on_board=on_board,
+        exclude_from_sim=exclude_from_sim)
 
 
 @mcp.tool()
@@ -463,6 +770,7 @@ def schematic_move_symbol(
     y: float,
     rotation: float | None = None,
     unit: int | None = None,
+    mirror: str | None = None,
 ) -> dict:
     """Move an existing schematic symbol to a new position.
 
@@ -475,6 +783,8 @@ def schematic_move_symbol(
             current one if not specified).
         unit: Which unit to move, required when a multi-unit part has several
               placed units.
+        mirror: "x" to flip it top to bottom, "y" left to right, after the
+              rotation, or "none" (default: keep as it is).
 
     The symbol's fields (reference, value text) move and turn with it. Wires and
     labels do not: redraw or delete the ones left behind. Pins that land on a
@@ -485,7 +795,7 @@ def schematic_move_symbol(
     that old position), "open_ends" (wire ends now touching nothing),
     "junctions_added" and "junctions_removed".
     """
-    return schematic.relocate_symbol(file_path, reference, x, y, rotation, unit)
+    return schematic.relocate_symbol(file_path, reference, x, y, rotation, unit, mirror)
 
 
 @mcp.tool()

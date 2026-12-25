@@ -14,6 +14,7 @@ from .hierarchy import (
     ReferencePool,
     SheetUse,
     find_designs,
+    load_design_tree,
     get_property,
     has_reference_at,
     real,
@@ -48,8 +49,14 @@ class _OpenDesigns:
 
 
 @contextlib.contextmanager
-def _open_designs(file_path: str, operation: str) -> Iterator[_OpenDesigns]:
-    """Lock and read every file of the designs a schematic belongs to."""
+def open_designs(
+    file_path: str, operation: str, also: str | None = None
+) -> Iterator[_OpenDesigns]:
+    """Lock and read every file of the designs a schematic belongs to.
+
+    also names a further schematic to lock, with the sheets below it; it need
+    not exist.
+    """
     guard.check_path(file_path, SCHEMATIC)
     locked = {real(file_path)}
     while True:
@@ -57,10 +64,13 @@ def _open_designs(file_path: str, operation: str) -> Iterator[_OpenDesigns]:
             opened = _OpenDesigns(
                 real(file_path), find_designs(file_path, load_design(file_path, SCHEMATIC))
             )
-            if opened.files <= locked:
+            needed = opened.files
+            if also is not None:
+                needed |= {real(also)} | set(load_design_tree(also).trees)
+            if needed <= locked:
                 yield opened
                 return
-        locked = opened.files  # lock them all, then read again
+        locked = needed  # lock them all, then read again
 
 
 # ── Annotation ──────────────────────────────────────────────────────────────
@@ -82,18 +92,27 @@ def annotate(file_path: str, whole_design: bool = False) -> dict:
     Returns {"changes": {prefix: [assigned_refs]}}, plus "files" if other files
     were changed too.
     """
-    with _open_designs(file_path, "annotate") as opened:
+    with open_designs(file_path, "annotate") as opened:
         changes: dict[str, list[str]] = {}
         for i, design in enumerate(opened.designs):
             targets = {opened.file} if i or not whole_design else set(design.trees)
-            _annotate_design(design, targets, changes, opened.changed, main=i == 0)
+            number_symbols(design, targets, changes, opened.changed, main=i == 0)
         return {"changes": changes, **opened.save()}
 
 
-def _annotate_design(
+def number_symbols(
     design: Design, targets: set[str], changes: dict[str, list[str]], changed: set[str],
-    main: bool,
+    main: bool, only_missing: bool = False,
 ) -> None:
+    """Number the symbols of the target files that need it, in each use of their sheet.
+
+    Args:
+        changes: Collects the references given out, by prefix.
+        changed: Collects the files whose tree was changed.
+        main: This is the files' own project, whose references KiCad shows.
+        only_missing: Leave symbols with a "?" alone; only give a reference to
+            those that have none for some use of their sheet.
+    """
     placed = [(use, sym, design.reference(sym, use)) for use, sym in design.symbols()]
     pool = ReferencePool(ref for _, _, ref in placed)
     holders = {(ref, symbol_unit(sym)) for use, sym, ref in placed
@@ -104,6 +123,11 @@ def _annotate_design(
         if use.file not in targets:
             continue
         if "?" in ref:
+            if only_missing:
+                if not has_reference_at(sym, use.path):
+                    changed.add(use.file)
+                    set_reference_at(sym, use.path, design.project, ref, symbol_unit(sym))
+                continue
             todo.append((use, sym, ref.replace("?", "")))
         elif not has_reference_at(sym, use.path):
             changed.add(use.file)
@@ -139,7 +163,7 @@ def rename_reference(file_path: str, old: str, new: str) -> dict:
     True, old_value, units} or {updated: False, error}, plus "files" if other
     files were changed too.
     """
-    with _open_designs(file_path, "rename_reference") as opened:
+    with open_designs(file_path, "rename_reference") as opened:
         design = opened.designs[0]
         references = design.references()
         holders = references.get(old, [])
@@ -161,6 +185,57 @@ def rename_reference(file_path: str, old: str, new: str) -> dict:
             opened.changed.add(use.file)
         return {"updated": True, "old_value": old, "units": sorted(renamed),
                 **opened.save()}
+
+
+# ── Part flags ──────────────────────────────────────────────────────────────
+
+FLAGS = ("dnp", "in_bom", "on_board", "exclude_from_sim")
+# KiCad writes these before the symbol's uuid, in this order
+_FLAG_ORDER = ("exclude_from_sim", "in_bom", "on_board", "dnp")
+
+
+def _set_flag(sym: SexpList, tag: str, value: bool) -> None:
+    text = "yes" if value else "no"
+    node = sym.find(tag)
+    if node is not None:
+        node.children[1:] = [text]
+        return
+    before = {"lib_name", "lib_id", "at", "mirror", "unit", "body_style", "convert",
+              *_FLAG_ORDER[:_FLAG_ORDER.index(tag)]}
+    index = max(i for i, c in enumerate(sym.children)
+                if i == 0 or isinstance(c, SexpList) and c.tag in before)
+    sym.children.insert(index + 1, SexpList([tag, text]))
+
+
+def set_part_flags(file_path: str, reference: str, **flags: bool | None) -> dict:
+    """Set a part's DNP, BOM, board and simulation flags on all of its units.
+
+    Args:
+        flags: Any of FLAGS; None leaves one as it is.
+
+    Returns {updated: True, units} or {updated: False, error}, plus "files" if
+    other files were changed and "also_affects" with the references of the same
+    symbol in other uses of a reused sheet, which share its flags.
+    """
+    wanted = {tag: flags[tag] for tag in FLAGS if flags.get(tag) is not None}
+    if not wanted:
+        raise ValueError(f"Give at least one of {', '.join(FLAGS)}.")
+    with open_designs(file_path, "set_part_flags") as opened:
+        design = opened.designs[0]
+        holders = design.references().get(reference, [])
+        if not any(use.file == opened.file for use, _ in holders):
+            return {"updated": False, "error": f"No symbol with reference {reference!r}"}
+        shared: set[str] = set()
+        for use, sym in holders:
+            for tag, value in wanted.items():
+                _set_flag(sym, tag, value)
+            opened.changed.add(use.file)
+            shared |= {design.reference(sym, other) for other in design.uses_of(use.file)}
+        result = {"updated": True, "units": sorted({symbol_unit(sym) for _, sym in holders}),
+                  **opened.save()}
+        if shared - {reference}:
+            result["also_affects"] = sorted(shared - {reference})
+        return result
 
 
 # ── Labels ──────────────────────────────────────────────────────────────────
@@ -192,7 +267,7 @@ def rename_label(file_path: str, old_name: str, new_name: str) -> dict:
     Returns {renamed: count}, plus "files" if other files were changed and
     "global_label_remains_in" with sheets that still use the old global name.
     """
-    with _open_designs(file_path, "rename_label") as opened:
+    with open_designs(file_path, "rename_label") as opened:
         trees = {f: tree for d in opened.designs for f, tree in d.trees.items()}
         root = trees[opened.file]
         count = _rename(root.find_all("label"), old_name, new_name)

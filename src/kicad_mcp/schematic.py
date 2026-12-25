@@ -15,7 +15,12 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import library, libtables, validate, wiring
-from .design_edits import annotate, rename_label, rename_reference  # noqa: F401
+from .design_edits import (  # noqa: F401
+    annotate,
+    rename_label,
+    rename_reference,
+    set_part_flags,
+)
 from .guard import SCHEMATIC, edits
 from .hierarchy import SheetReferences, node_uuid, sheet_file, sheet_name
 from .sexp_parser import (
@@ -545,6 +550,7 @@ def _build_symbol_node(
     y: float,
     rotation: float,
     unit: int,
+    mirror: str | None = None,
 ) -> SexpList:
     """Build a placed-symbol node from its lib_symbols definition.
 
@@ -568,6 +574,7 @@ def _build_symbol_node(
         f'(on_board {_flag(lib_sym, "on_board", "yes")}) (dnp no) '
         f'(uuid "{sym_uuid}"))'
     )
+    _set_mirror(node, mirror)
     for name in _INSTANCE_FIELDS:
         lib_prop = _lib_property(lib_sym, name)
         val = field_values[name]
@@ -576,7 +583,7 @@ def _build_symbol_node(
         effects_node = lib_prop.find("effects") if lib_prop is not None else None
         if lib_prop is not None:
             fx, fy, fangle = _read_at(lib_prop)
-            dx, dy = _symbol_offset(fx, fy, rotation)
+            dx, dy = _symbol_offset(fx, fy, rotation, mirror)
         else:
             dx, dy, fangle = 0.0, 0.0, 0.0
         prop = parse(
@@ -600,6 +607,22 @@ def _build_symbol_node(
                 node.append(parse(f'(pin "{esc(num)}" (uuid "{_new_uuid()}"))'))
 
     return node
+
+
+def _check_mirror(mirror: str | None) -> str | None:
+    """Accept "x", "y", or "none" and None for not mirrored."""
+    if mirror not in (None, "none", "x", "y"):
+        raise ValueError(f"mirror must be 'x', 'y' or 'none', not {mirror!r}.")
+    return None if mirror == "none" else mirror
+
+
+def _set_mirror(sym: SexpList, mirror: str | None) -> None:
+    node = sym.find("mirror")
+    if node is not None:
+        sym.remove_child(node)
+    if mirror is not None:
+        at = next(i for i, c in enumerate(sym.children) if isinstance(c, SexpList) and c.tag == "at")
+        sym.children.insert(at + 1, SexpList(["mirror", mirror]))
 
 
 def _check_unit(lib_sym: SexpList, lib_id: str, unit: int) -> None:
@@ -673,7 +696,7 @@ def _connect_symbols(root: SexpList, nodes: list[SexpList]) -> dict:
 def _add_symbol(
     root: SexpList, references: SheetReferences, lib_id: str, reference: str,
     value: str | None, footprint: str | None, x: float, y: float,
-    rotation: float = 0, unit: int = 1,
+    rotation: float = 0, unit: int = 1, mirror: str | None = None,
 ) -> SexpList:
     """Build a symbol, give it its references and insert it."""
     rotation = validate.right_angle(rotation)
@@ -681,6 +704,7 @@ def _add_symbol(
     _check_unit(lib_sym, lib_id, unit)
     node = _build_symbol_node(
         root, lib_sym, lib_id, reference, value, footprint, x, y, rotation, unit,
+        _check_mirror(mirror),
     )
     references.assign(node, reference)
     _insert_item(root, node)
@@ -701,7 +725,7 @@ def place_symbols(file_path: str, symbols: list[dict]) -> dict:
     """Place component symbols in a single file read/write cycle.
 
     Each dict needs lib_id, reference, x and y, and can have value (default:
-    the library's), footprint, rotation and unit. Pins that land on a wire are
+    the library's), footprint, rotation, unit and mirror. Pins that land on a wire are
     connected to it.
 
     Returns {uuids}, plus "references" for a sheet that is used more than once
@@ -719,7 +743,7 @@ def place_symbols(file_path: str, symbols: list[dict]) -> dict:
         nodes.append(_add_symbol(
             root, references, lib_id, validate.field(item, "reference", what),
             item.get("value"), item.get("footprint"), *_item_position(item, what, True),
-            item.get("rotation", 0), item.get("unit", 1),
+            item.get("rotation", 0), item.get("unit", 1), item.get("mirror"),
         ))
     report = _connect_symbols(root, nodes)
     write_file(file_path, root)
@@ -755,6 +779,17 @@ def _describe_pins(
     ]
 
 
+def _wire_path(path: list[tuple[float, float]], snap: bool) -> list[wiring.Key]:
+    points = [
+        wiring.key(_snap(x, snap), _snap(y, snap))
+        for x, y in validate.points(path, 2, "A wire", validate.SCHEMATIC_LIMIT_MM)
+    ]
+    points = [p for i, p in enumerate(points) if i == 0 or p != points[i - 1]]
+    if len(points) < 2:
+        raise ValueError("All wire segments were zero-length.")
+    return points
+
+
 @edits(SCHEMATIC)
 def add_wires(
     file_path: str, wires: list[list[tuple[float, float]]], snap: bool = True
@@ -770,25 +805,21 @@ def add_wires(
     lies on the wires}, plus "junctions_added" and "open_ends" (wire ends that
     touch nothing) if there are any.
     """
-    paths: list[list[wiring.Key]] = []
-    for path in wires:
-        points = [
-            wiring.key(_snap(x, snap), _snap(y, snap))
-            for x, y in validate.points(path, 2, "A wire", validate.SCHEMATIC_LIMIT_MM)
-        ]
-        points = [p for i, p in enumerate(points) if i == 0 or p != points[i - 1]]
-        if len(points) < 2:
-            raise ValueError("All wire segments were zero-length.")
-        paths.append(points)
-
+    paths = [_wire_path(path, snap) for path in wires]
     root = _load(file_path)
+    result = _draw_wires(file_path, root, paths)
+    write_file(file_path, root)
+    return result
+
+
+def _draw_wires(file_path: str, root: SexpList, paths: list[list[wiring.Key]]) -> dict:
+    """Add wires to the tree and connect them. Returns what add_wires does."""
     pins = _all_pins(root)
     drawing = _open_wiring(root, pins)
     lines = [list(zip(path, path[1:])) for path in paths]
     nodes = [[drawing.add_wire(a, b) for a, b in line] for line in lines]
     touched = drawing.touched_by(segment for line in lines for segment in line)
     drawing.connect(touched)
-    write_file(file_path, root)
 
     on_wire = set(touched)
     reached = [p for p in pins if p.point in on_wire]
@@ -999,11 +1030,13 @@ def relocate_symbol(
     y: float,
     rotation: float | None = None,
     unit: int | None = None,
+    mirror: str | None = None,
 ) -> dict:
-    """Move and optionally rotate a placed symbol; its fields move and turn with it.
+    """Move a placed symbol, and optionally turn it; its fields go with it.
 
     Wires stay where they are. Pins that land on a wire are connected to it.
-    For multi-unit parts, `unit` selects which placed unit to move.
+    For multi-unit parts, `unit` selects which placed unit to move. mirror is
+    "x" (top to bottom), "y" (left to right) or "none"; None keeps it.
 
     Returns {moved}, plus "disconnected_pins" (pins that were attached to
     something at the old position, given as {pin, x, y}), "junctions_added",
@@ -1024,7 +1057,7 @@ def relocate_symbol(
     attached = [p for p in pins if p.owner is sym
                 and (before.things_at(p.point, pins=False) or p.point in others)]
 
-    _place_at(sym, x, y, rotation)
+    _place_at(sym, x, y, rotation, _symbol_mirror(sym) if mirror is None else _check_mirror(mirror))
 
     moved_pins = _symbol_pins(root, sym)
     now = {(p.number, p.point) for p in moved_pins}
@@ -1040,8 +1073,11 @@ def relocate_symbol(
     return {**result, **_wiring_report(wires, [p.point for p in left])}
 
 
-def _place_at(sym: SexpList, x: float, y: float, rotation: float | None) -> None:
-    """Set a symbol's position and rotation and carry its fields along."""
+def _place_at(
+    sym: SexpList, x: float, y: float, rotation: float | None, mirror: str | None
+) -> None:
+    """Set a symbol's position, rotation and mirroring and carry its fields along."""
+    old_mirror = _symbol_mirror(sym)
     old_x, old_y, old_rot = _read_at(sym)
     new_rot = old_rot if rotation is None else validate.right_angle(rotation)
     at_node = sym.find("at")
@@ -1050,14 +1086,16 @@ def _place_at(sym: SexpList, x: float, y: float, rotation: float | None) -> None
     else:
         at_node.children = ["at", x, y, new_rot]
 
+    if mirror != old_mirror:
+        _set_mirror(sym, mirror)
+
     # Field positions in the file are absolute
-    mirror = _symbol_mirror(sym)
     for prop in sym.find_all("property"):
         prop_at = prop.find("at")
         if prop_at is not None and len(prop_at.children) >= 3:
             dx, dy = float(prop_at.children[1]) - old_x, float(prop_at.children[2]) - old_y
-            if new_rot != old_rot:
-                dx, dy = _turn_offset(dx, dy, (old_rot, mirror), (new_rot, mirror))
+            if (new_rot, mirror) != (old_rot, old_mirror):
+                dx, dy = _turn_offset(dx, dy, (old_rot, old_mirror), (new_rot, mirror))
             prop_at.children[1:3] = [round(x + dx, 4), round(y + dy, 4)]
 
 
