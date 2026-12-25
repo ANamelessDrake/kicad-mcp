@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-import math
 import re
 from pathlib import Path
 
 from . import library
+from .geometry import extent_points
 from .libtables import (
     KINDS,
     Library,
@@ -19,9 +19,6 @@ from .libtables import (
     resolve_library,
 )
 from .sexp_parser import SexpList
-
-Point = tuple[float, float]
-
 
 def _split_id(lib_id: str) -> tuple[str, str]:
     lib_name, sep, name = lib_id.partition(":")
@@ -145,87 +142,12 @@ def symbol_info(
 # ── Footprints ──────────────────────────────────────────────────────────────
 
 
-def _circle_through(a: Point, b: Point, c: Point) -> tuple[Point, float] | None:
-    """Centre and radius of the circle through three points; None if collinear."""
-    d = 2 * (a[0] * (b[1] - c[1]) + b[0] * (c[1] - a[1]) + c[0] * (a[1] - b[1]))
-    if abs(d) < 1e-12:
-        return None
-    sa, sb, sc = (p[0] ** 2 + p[1] ** 2 for p in (a, b, c))
-    centre = (
-        (sa * (b[1] - c[1]) + sb * (c[1] - a[1]) + sc * (a[1] - b[1])) / d,
-        (sa * (c[0] - b[0]) + sb * (a[0] - c[0]) + sc * (b[0] - a[0])) / d,
-    )
-    return centre, math.dist(centre, a)
-
-
-def _arc_extremes(centre: Point, radius: float, start: float, sweep: float) -> list[Point]:
-    """End points of an arc (radians) plus the axis extremes it passes through."""
-    angles = [start, start + sweep]
-    for quarter in range(4):
-        angle = quarter * math.pi / 2
-        offset = (angle - start) % math.tau if sweep >= 0 else -((start - angle) % math.tau)
-        if abs(offset) <= abs(sweep):
-            angles.append(start + offset)
-    return [
-        (centre[0] + radius * math.cos(a), centre[1] + radius * math.sin(a)) for a in angles
-    ]
-
-
-def _arc_points(shape: SexpList) -> list[Point]:
-    start, mid, end = (tuple(_numbers(shape.find(t))[:2]) for t in ("start", "mid", "end"))
-    if mid:
-        circle = _circle_through(start, mid, end)
-        if circle is None:
-            return [start, mid, end]
-        centre, radius = circle
-        a0, a1, a2 = (math.atan2(p[1] - centre[1], p[0] - centre[0]) for p in (start, mid, end))
-        sweep = (a2 - a0) % math.tau
-        if (a1 - a0) % math.tau > sweep:
-            sweep -= math.tau
-        return _arc_extremes(centre, radius, a0, sweep)
-    # Up to KiCad 5: "start" is the centre, "end" the first point, plus an angle
-    angle = math.radians((_numbers(shape.find("angle")) or [0.0])[0])
-    first = math.atan2(end[1] - start[1], end[0] - start[0])
-    return _arc_extremes(start, math.dist(start, end), first, angle)
-
-
-def _bezier_points(control: list[Point], steps: int = 64) -> list[Point]:
-    p0, p1, p2, p3 = control
-    return [
-        tuple(
-            (1 - t) ** 3 * p0[i] + 3 * (1 - t) ** 2 * t * p1[i]
-            + 3 * (1 - t) * t ** 2 * p2[i] + t ** 3 * p3[i]
-            for i in (0, 1)
-        )
-        for t in (n / steps for n in range(steps + 1))
-    ]
-
-
-def _shape_points(shape: SexpList) -> list[Point]:
-    """Points spanning the extent of a graphic item's centreline."""
-    if shape.tag in ("fp_line", "fp_rect"):
-        return [tuple(_numbers(shape.find(t))[:2]) for t in ("start", "end")]
-    if shape.tag == "fp_circle":
-        centre, edge = (tuple(_numbers(shape.find(t))[:2]) for t in ("center", "end"))
-        radius = math.dist(centre, edge)
-        return [(centre[0] - radius, centre[1] - radius), (centre[0] + radius, centre[1] + radius)]
-    if shape.tag == "fp_arc":
-        return _arc_points(shape)
-    pts = shape.find("pts")
-    if shape.tag not in ("fp_poly", "fp_curve") or pts is None:
-        return []
-    points = [tuple(_numbers(xy)[:2]) for xy in pts.find_all("xy")]
-    for arc in pts.find_all("arc"):
-        points.extend(_arc_points(arc))
-    return _bezier_points(points) if shape.tag == "fp_curve" and len(points) == 4 else points
-
-
 def _layer_bounds(footprint: SexpList, layer: str) -> dict | None:
     """Bounding box of the graphics (not text) on a layer, in mm."""
     points = [
         point for shape in footprint.children
         if isinstance(shape, SexpList) and str(shape.find_value("layer")) == layer
-        for point in _shape_points(shape)
+        for point in extent_points(shape)
     ]
     if not points:
         return None

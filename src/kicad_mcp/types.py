@@ -109,6 +109,12 @@ class PadInfo:
     net_name: str
     position: Point  # relative to the footprint origin, unrotated
     absolute_position: Point | None = None  # board coordinates
+    type: str = ""  # "smd", "thru_hole", "np_thru_hole" or "connect"
+    shape: str = ""  # "rect", "roundrect", "circle", "oval", "trapezoid", "custom"
+    size: list[float] | None = None  # width, height
+    rotation: float = 0.0  # on the board
+    drill: list[float] | None = None  # one diameter, or width and height of a slot
+    layers: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -122,17 +128,23 @@ class FootprintInstance:
     rotation: float
     layer: str
     pads: list[PadInfo] = field(default_factory=list)
+    attributes: list[str] = field(default_factory=list)  # "smd", "through_hole", "dnp", ...
+    dnp: bool = False
+    locked: bool = False
 
 
 @dataclass
 class TraceInfo:
-    """A copper trace segment on a PCB."""
+    """A straight or curved copper track on a PCB."""
     uuid: str
     start: Point
     end: Point
     width: float
     layer: str
     net: int
+    net_name: str = ""
+    mid: Point | None = None  # a point on the curve, only for an arc
+    locked: bool = False
 
 
 @dataclass
@@ -143,16 +155,72 @@ class ViaInfo:
     size: float
     drill: float
     net: int
+    net_name: str = ""
+    type: str = "through"  # "through", "blind", "buried" or "micro"
+    layers: list[str] = field(default_factory=list)  # first and last layer
+    locked: bool = False
 
 
 @dataclass
 class ZoneInfo:
-    """A copper zone/pour on a PCB."""
+    """A copper zone or a rule area on a PCB."""
     uuid: str
     net_number: int
     net_name: str
-    layer: str
+    layer: str  # the first of layers
     outline: list[Point]
+    layers: list[str] = field(default_factory=list)
+    holes: list[list[Point]] = field(default_factory=list)
+    name: str = ""
+    priority: int = 0
+    clearance: float | None = None
+    min_thickness: float | None = None
+    pad_connection: str | None = None  # "thermal", "solid", "none" or "thru_hole_only"
+    thermal_gap: float | None = None
+    thermal_bridge_width: float | None = None
+    fill_type: str | None = None  # "solid" or "hatch"
+    filled: bool = False
+    not_allowed: list[str] | None = None  # only for a rule area (keepout)
+    locked: bool = False
+
+
+@dataclass
+class BoardTextInfo:
+    """A text on a PCB that isn't part of a footprint."""
+    uuid: str
+    text: str
+    position: Point
+    rotation: float
+    layer: str
+    size: list[float] | None = None  # height, width
+    thickness: float | None = None
+    justify: list[str] = field(default_factory=list)  # "left", "top", "mirror", ...
+    locked: bool = False
+
+
+@dataclass
+class GraphicInfo:
+    """A shape, dimension or image on a PCB that isn't part of a footprint."""
+    uuid: str
+    shape: str  # "line", "rect", "circle", "arc", "polygon", "curve", "dimension", ...
+    layer: str
+    width: float | None = None
+    start: Point | None = None
+    mid: Point | None = None
+    end: Point | None = None
+    center: Point | None = None
+    radius: float | None = None
+    points: list[Point] | None = None
+    filled: bool = False
+    locked: bool = False
+
+
+@dataclass
+class LayerInfo:
+    """An enabled layer of a PCB."""
+    name: str
+    type: str  # "signal", "power", "mixed", "jumper" or "user"
+    user_name: str = ""
 
 
 @dataclass
@@ -187,3 +255,9 @@ class PCBData:
     vias: list[ViaInfo] = field(default_factory=list)
     zones: list[ZoneInfo] = field(default_factory=list)
     board_outline: list[Point] = field(default_factory=list)
+    board_cutouts: list[list[Point]] = field(default_factory=list)
+    other_outlines: list[list[Point]] = field(default_factory=list)  # e.g. more boards in a panel
+    texts: list[BoardTextInfo] = field(default_factory=list)
+    graphics: list[GraphicInfo] = field(default_factory=list)
+    layers: list[LayerInfo] = field(default_factory=list)
+    thickness: float | None = None

@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from kicad_mcp import libinfo, library
+from kicad_mcp import geometry, libinfo, library
 from kicad_mcp.sexp_parser import format_sexp
 from tests.conftest import needs_footprint_libs, needs_kicad_cli, needs_symbol_libs
 from tests.library_helpers import (
@@ -308,7 +308,7 @@ def test_curve_extent_follows_the_curve():
     from kicad_mcp.sexp_parser import parse
 
     curve = parse("(fp_curve (pts (xy -2 0) (xy -4 0) (xy -4 1) (xy -2 1)) (layer F.Fab))")
-    xs, ys = zip(*libinfo._shape_points(curve))
+    xs, ys = zip(*geometry.extent_points(curve))
     assert (min(xs), max(xs), min(ys), max(ys)) == pytest.approx((-3.5, -2, 0, 1))
 
 
@@ -318,7 +318,7 @@ def test_arc_extent_in_both_directions(start, end, mid_y):
     from kicad_mcp.sexp_parser import parse
 
     arc = parse(f"(fp_arc (start {start}) (mid 0 {mid_y}) (end {end}) (layer F.CrtYd))")
-    xs, ys = zip(*libinfo._shape_points(arc))
+    xs, ys = zip(*geometry.extent_points(arc))
     expected = (-3, 3, min(0, mid_y), max(0, mid_y))
     assert (min(xs), max(xs), min(ys), max(ys)) == pytest.approx(expected)
 
@@ -328,7 +328,7 @@ def test_kicad_5_arcs():
     from kicad_mcp.sexp_parser import parse
 
     arc = parse("(fp_arc (start 0 0) (end 2 0) (angle 180) (layer F.CrtYd) (width 0.05))")
-    xs, ys = zip(*libinfo._shape_points(arc))
+    xs, ys = zip(*geometry.extent_points(arc))
     assert (min(xs), max(xs), min(ys), max(ys)) == pytest.approx((-2, 2, 0, 2))
 
 

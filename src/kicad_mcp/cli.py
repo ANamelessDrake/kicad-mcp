@@ -12,9 +12,9 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from . import bom, checks, netlist
+from . import board_items, bom, checks, netlist
 from .guard import BOARD, SCHEMATIC, check_path, edits
-from .sexp_parser import SexpList, parse
+from .sexp_parser import parse
 
 # Seconds. Generous, because dense boards take minutes on slow machines; the
 # limits only exist so that a hung process does not block the server forever.
@@ -232,42 +232,17 @@ def board_layers(file_path: str) -> dict[str, str]:
             if depth == 0:
                 break
         pos += 1
-    layers = {}
-    for node in parse(text[start.start():pos + 1]).children:
-        if isinstance(node, SexpList) and len(node.children) >= 3:
-            name = str(node.children[1])
-            layers[name] = str(node.children[3]) if len(node.children) > 3 else name
-    return layers
-
-
-# KiCad's file format abbreviates these; its UI and kicad-cli also use the long form
-_LONG_LAYER_NAMES = {
-    "F.Silkscreen": "F.SilkS", "B.Silkscreen": "B.SilkS",
-    "F.Courtyard": "F.CrtYd", "B.Courtyard": "B.CrtYd",
-    "F.Adhesive": "F.Adhes", "B.Adhesive": "B.Adhes",
-    "User.Drawings": "Dwgs.User", "User.Comments": "Cmts.User",
-    "User.Eco1": "Eco1.User", "User.Eco2": "Eco2.User",
-}
+    table = board_items.layer_table(parse(text[start.start():pos + 1]))
+    return {entry["name"]: entry["user_name"] or entry["name"] for entry in table}
 
 
 def resolve_layers(file_path: str, layers: list[str]) -> list[str]:
-    """Translate layer names to KiCad's canonical ones, dropping repeats.
+    """Translate layer names to canonical ones, dropping repeats; see match_layers.
 
-    Accepts canonical names, KiCad's long names (F.Silkscreen) and names the
-    user gave the layers of this board. Raises ValueError for anything else:
-    kicad-cli only prints a warning and leaves the layer out.
+    An unknown name raises, because kicad-cli only prints a warning and
+    leaves the layer out.
     """
-    enabled = board_layers(file_path)
-    by_user_name = {user: name for name, user in enabled.items()}
-    resolved = []
-    for layer in layers:
-        name = next((n for n in (layer, _LONG_LAYER_NAMES.get(layer), by_user_name.get(layer))
-                     if n in enabled), None)
-        if name is None:
-            raise ValueError(
-                f"Layer {layer!r} is not enabled on this board. Available: {', '.join(enabled)}")
-        resolved.append(name)
-    return list(dict.fromkeys(resolved))
+    return board_items.match_layers(board_layers(file_path), layers)
 
 
 def fabrication_layers(file_path: str) -> list[str]:
