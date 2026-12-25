@@ -781,6 +781,8 @@ def _add_via_to_root(
 
 
 ZONE_FILL_TYPES = ("solid", "hatch")
+# Zone pad connection -> the token KiCad puts in (connect_pads ...)
+ZONE_PAD_CONNECTIONS = {"thermal": "", "solid": "yes ", "none": "no "}
 
 
 def add_zone(
@@ -789,14 +791,25 @@ def add_zone(
     layer: str,
     outline_points: list[tuple[float, float]],
     fill_type: str = "solid",
+    priority: int = 0,
+    pad_connection: str = "thermal",
+    clearance: float = 0.5,
 ) -> str:
     """Add a copper zone/pour. Returns the UUID.
 
     fill_type is "solid" or "hatch" (a 1 mm grid of 1.5 mm openings).
+    Where zones overlap, the higher priority fills first. pad_connection is
+    "thermal" (spokes), "solid" (full copper, for high current) or "none".
     KiCad computes the actual fill when the board is refilled (B key).
     """
     if fill_type not in ZONE_FILL_TYPES:
         raise ValueError(f"fill_type must be one of {ZONE_FILL_TYPES}, not {fill_type!r}.")
+    if pad_connection not in ZONE_PAD_CONNECTIONS:
+        raise ValueError(
+            f"pad_connection must be one of {tuple(ZONE_PAD_CONNECTIONS)}, not {pad_connection!r}."
+        )
+    if priority < 0 or clearance < 0:
+        raise ValueError("priority and clearance must not be negative.")
     if len(outline_points) < 3:
         raise ValueError("A zone outline needs at least 3 points.")
 
@@ -814,7 +827,8 @@ def add_zone(
     zone_sexp = (
         f'(zone (net {net_num}) (net_name "{esc(net_name)}") (layer "{esc(layer)}") '
         f'(uuid "{zone_uuid}") (hatch edge 0.5) '
-        f'(connect_pads (clearance 0.5)) (min_thickness 0.25) (filled_areas_thickness no) '
+        f'{f"(priority {priority}) " if priority else ""}'
+        f'(connect_pads {ZONE_PAD_CONNECTIONS[pad_connection]}(clearance {clearance})) (min_thickness 0.25) (filled_areas_thickness no) '
         f'(fill yes{hatch} (thermal_gap 0.5) (thermal_bridge_width 0.5)) '
         f'(polygon (pts {pts_str})))'
     )

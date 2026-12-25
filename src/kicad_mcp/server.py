@@ -684,6 +684,9 @@ def pcb_add_zone(
     layer: str,
     outline_points: list[list[float]],
     fill_type: str = "solid",
+    priority: int = 0,
+    pad_connection: str = "thermal",
+    clearance: float = 0.5,
 ) -> dict:
     """Add a copper zone/pour.
 
@@ -693,11 +696,16 @@ def pcb_add_zone(
         layer: Copper layer (e.g., "B.Cu").
         outline_points: List of [x, y] coordinate pairs defining the zone boundary.
         fill_type: "solid" (default) or "hatch".
+        priority: Higher fills first where zones overlap (default 0).
+        pad_connection: "thermal" (default), "solid" for high-current pads,
+            or "none".
+        clearance: Zone clearance in mm (default 0.5).
 
     Returns the UUID of the zone.
     """
     pts = [(p[0], p[1]) for p in outline_points]
-    uuid = pcb.add_zone(file_path, net_name, layer, pts, fill_type)
+    uuid = pcb.add_zone(file_path, net_name, layer, pts, fill_type,
+                        priority, pad_connection, clearance)
     return {"uuid": uuid}
 
 

@@ -364,6 +364,27 @@ class TestZones:
         with pytest.raises(ValueError, match="fill_type"):
             add_zone(sample_pcb, "GND", "F.Cu", [(0, 0), (10, 0), (10, 10)], "checkerboard")
 
+    def test_zone_priority_solid_pads_and_clearance(self, sample_pcb):
+        uuid = add_zone(sample_pcb, "GND", "F.Cu", [(0, 0), (10, 0), (10, 10)],
+                        priority=3, pad_connection="solid", clearance=0.25)
+        zone = next(z for z in parse_file(sample_pcb).find_all("zone")
+                    if str(z.find("uuid").children[1]) == uuid)
+        assert int(str(zone.find("priority").children[1])) == 3
+        pads = zone.find("connect_pads")
+        assert str(pads.children[1]) == "yes"
+        assert float(str(pads.find("clearance").children[1])) == 0.25
+
+    def test_zone_defaults_keep_thermal_pads(self, sample_pcb):
+        uuid = add_zone(sample_pcb, "GND", "F.Cu", [(0, 0), (10, 0), (10, 10)])
+        zone = next(z for z in parse_file(sample_pcb).find_all("zone")
+                    if str(z.find("uuid").children[1]) == uuid)
+        assert zone.find("priority") is None
+        assert zone.find("connect_pads").children[1].tag == "clearance"
+
+    def test_zone_unknown_pad_connection_rejected(self, sample_pcb):
+        with pytest.raises(ValueError, match="pad_connection"):
+            add_zone(sample_pcb, "GND", "F.Cu", [(0, 0), (10, 0), (10, 10)], pad_connection="glue")
+
 
 class TestOutline:
     def test_lines_are_chained_in_order(self, tmp_dir):
