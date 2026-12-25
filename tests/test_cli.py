@@ -63,7 +63,8 @@ def test_manufacturing_export_is_repeatable(tmp_path):
 
 
 def test_bom_limited_to_placed_parts_and_excludes(tmp_path):
-    from kicad_mcp.cli import _generate_bom, _generate_cpl
+    from kicad_mcp import bom
+    from kicad_mcp.cli import _generate_cpl
     pos = tmp_path / "pos.csv"
     pos.write_text(
         "Ref,Val,Package,PosX,PosY,Rot,Side\n"
@@ -84,7 +85,7 @@ def test_bom_limited_to_placed_parts_and_excludes(tmp_path):
         "C9,1uF,C_0402,\n"
     )
     bom_out = tmp_path / "bom.csv"
-    report = _generate_bom(str(bom_in), str(bom_out), "jlcpcb", placed)
+    report = bom.write_fab_bom(bom.read_csv(str(bom_in)), str(bom_out), "jlcpcb", placed)
     text = bom_out.read_text()
     assert "R1,R2" in text and "J2" not in text
     assert report["bom_dropped"] == ["C9", "J2"]
