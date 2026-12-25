@@ -30,6 +30,12 @@ class SymbolInstance:
     pins: list[PinInfo] = field(default_factory=list)
     unit: int = 1
     mirror: str | None = None  # None, "x" or "y"
+    dnp: bool = False
+    in_bom: bool = True
+    on_board: bool = True
+    exclude_from_sim: bool = False
+    # Sheet name to reference, only for a file that a design uses more than once
+    references: dict[str, str] | None = None
 
 
 @dataclass
@@ -46,7 +52,53 @@ class LabelInfo:
     name: str
     position: Point
     rotation: float
-    label_type: str = "label"  # "label", "global_label", "power_port"
+    label_type: str = "label"  # "label", "global_label", "hierarchical_label"
+    shape: str | None = None  # "input", "output", ...; None for local labels
+
+
+@dataclass
+class MarkInfo:
+    """A junction dot or a no-connect flag."""
+    uuid: str
+    position: Point
+
+
+@dataclass
+class BusEntryInfo:
+    """The diagonal stub between a wire and a bus."""
+    uuid: str
+    position: Point
+    end: Point
+
+
+@dataclass
+class TextInfo:
+    """A text, or a text box, which also has a size."""
+    uuid: str
+    text: str
+    position: Point
+    rotation: float
+    size: Point | None = None
+
+
+@dataclass
+class SheetPinInfo:
+    uuid: str
+    name: str
+    shape: str
+    position: Point
+
+
+@dataclass
+class SheetInfo:
+    """A sheet symbol, which stands for another schematic file."""
+    uuid: str
+    name: str
+    file: str
+    position: Point  # top left corner
+    size: Point
+    pins: list[SheetPinInfo] = field(default_factory=list)
+    pages: list[str] = field(default_factory=list)  # one per use
 
 
 @dataclass
@@ -116,6 +168,14 @@ class SchematicData:
     symbols: list[SymbolInstance] = field(default_factory=list)
     wires: list[WireInfo] = field(default_factory=list)
     labels: list[LabelInfo] = field(default_factory=list)
+    junctions: list[MarkInfo] = field(default_factory=list)
+    no_connects: list[MarkInfo] = field(default_factory=list)
+    buses: list[WireInfo] = field(default_factory=list)
+    bus_entries: list[BusEntryInfo] = field(default_factory=list)
+    sheets: list[SheetInfo] = field(default_factory=list)
+    texts: list[TextInfo] = field(default_factory=list)
+    paper: str = ""
+    title_block: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass

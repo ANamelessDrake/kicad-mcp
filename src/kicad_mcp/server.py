@@ -70,8 +70,14 @@ mcp = ThreadedFastMCP(
 def schematic_read(file_path: str) -> dict:
     """Read and parse a .kicad_sch file.
 
-    Returns structured JSON with components (ref, value, footprint, position, pins),
-    wires, and labels.
+    Returns {symbols, wires, labels, junctions, no_connects, buses, bus_entries,
+    sheets, texts, paper, title_block}; positions are in mm. Each symbol has its
+    reference, value, footprint, position, pins and the dnp, in_bom and on_board
+    flags. labels holds local, global and hierarchical ones (label_type). A sheet
+    has its file, pins and page numbers.
+
+    A file that the design uses as a sheet more than once has one reference per
+    use: "references" maps each sheet to it, and "reference" is the first.
     """
     logger.info("schematic_read: %s", file_path)
     data = schematic.read_schematic(file_path)
@@ -104,16 +110,26 @@ def schematic_place_symbol(
         unit: Unit to place for multi-unit parts (e.g. 2 for the second op-amp
               of an LM358). Place each unit with the same reference.
 
-    Fails if the symbol isn't in the schematic or KiCad's libraries, or if
-    the same reference and unit are already placed.
+    Pins that land on a wire are connected to it. In a sheet that the design
+    uses more than once, the reference goes to the first use and each other use
+    gets the next free number.
 
-    Returns the UUID of the placed symbol.
+    Fails if the symbol isn't in the schematic or KiCad's libraries, or if the
+    same reference and unit are already placed on any sheet of the design (found
+    through the .kicad_pro in the file's folder or the two above it).
+
+    Returns {uuid}, plus "references" ({sheet: reference}) in a reused sheet and
+    "junctions_added" if a pin landed on a wire.
     """
     logger.info("schematic_place_symbol: %s %s at (%s,%s)", lib_id, reference, x, y)
-    uuid = schematic.place_symbol(
-        file_path, lib_id, reference, value, footprint, x, y, rotation, unit
-    )
-    return {"uuid": uuid}
+    result = schematic.place_symbols(file_path, [{
+        "lib_id": lib_id, "reference": reference, "value": value, "footprint": footprint,
+        "x": x, "y": y, "rotation": rotation, "unit": unit,
+    }])
+    uuid = result.pop("uuids")[0]
+    if "references" in result:
+        result["references"] = result["references"][uuid]
+    return {"uuid": uuid, **result}
 
 
 @mcp.tool()
@@ -122,16 +138,60 @@ def schematic_add_wire(
 ) -> dict:
     """Add a wire between a series of (x, y) points.
 
+    Where the wire ends on another wire, or runs over a pin or another wire's
+    end, they are connected as in KiCad's editor: the wire is split there, with a
+    junction dot if three or more things meet. Wires that only cross are not
+    connected; use schematic_add_junction for that.
+
     Args:
         file_path: Path to the .kicad_sch file.
         points: List of [x, y] coordinate pairs in mm.
         snap: Snap coordinates to the 1.27 mm grid (default true). Pass false
               when targeting off-grid pins reported by schematic_get_pin_positions.
 
-    Returns the UUID of the last wire segment.
+    Returns {uuid: last segment, uuids: all segments, pins: every pin that lies
+    on the wire}, plus "junctions_added" and "open_ends" (ends of the wire that
+    touch nothing) if there are any. Check pins for ones you did not mean to
+    connect.
     """
-    uuid = schematic.add_wire(file_path, points, snap)
-    return {"uuid": uuid}
+    result = schematic.add_wires(file_path, [points], snap)
+    uuids = result.pop("wires")[0]
+    return {"uuid": uuids[-1], "uuids": uuids, **result}
+
+
+@mcp.tool()
+def schematic_add_junction(file_path: str, x: float, y: float, snap: bool = True) -> dict:
+    """Connect all wires that meet or cross at a point, with a junction dot.
+
+    Only needed to join wires that cross: schematic_add_wire adds the junctions
+    where wires meet. To disconnect them again, delete the junction.
+
+    Args:
+        file_path: Path to the .kicad_sch file.
+        x: X position in mm.
+        y: Y position in mm.
+        snap: Snap coordinates to the 1.27 mm grid (default true).
+
+    Returns {uuid, created}; created is false if there already was a junction.
+    Fails if there are not at least two wires or pins at the point.
+    """
+    return schematic.add_junction(file_path, x, y, snap)
+
+
+@mcp.tool()
+def schematic_add_missing_junctions(file_path: str) -> dict:
+    """Connect every wire end or pin that lies on the middle of a wire.
+
+    Repairs a schematic whose wires were drawn without junctions: KiCad treats
+    a wire that ends on the middle of another as not connected. Wires that only
+    cross are left alone. This can change nets, so compare the netlist after.
+
+    Args:
+        file_path: Path to the .kicad_sch file.
+
+    Returns {junctions_added: [{x, y}], wires_split: count}.
+    """
+    return schematic.add_missing_junctions(file_path)
 
 
 @mcp.tool()
@@ -208,14 +268,20 @@ def schematic_add_global_label(
 def schematic_delete(file_path: str, uuid: str) -> dict:
     """Delete any schematic element by UUID.
 
+    A junction that no longer joins three things goes too, and the wire it had split
+    becomes one again (under one of the two UUIDs). Deleting a junction disconnects
+    the wires that cross or end there. A wire drawn with several segments, or split by a
+    junction, has a UUID per segment.
+
     Args:
         file_path: Path to the .kicad_sch file.
         uuid: UUID of the element to delete.
 
-    Returns whether the element was found and deleted.
+    Returns {deleted}, plus "open_ends" ([{x, y}], wire ends that now touch
+    nothing) and "junctions_removed" if there are any.
     """
-    found = schematic.delete_by_uuid(file_path, uuid)
-    return {"deleted": found}
+    result = schematic.delete_items(file_path, [uuid])
+    return {"deleted": result.pop("found")[0], **result}
 
 
 @mcp.tool()
@@ -240,15 +306,23 @@ def schematic_add_labels(file_path: str, labels: list[dict], snap: bool = True) 
 def schematic_delete_many(file_path: str, uuids: list[str]) -> dict:
     """Delete multiple schematic elements by UUID in a single operation.
 
+    A junction that no longer joins three things goes too, and the wire it had split
+    becomes one again (under one of the two UUIDs). Deleting a junction disconnects
+    the wires that cross or end there. A wire drawn with several segments, or split by a
+    junction, has a UUID per segment.
+
     Args:
         file_path: Path to the .kicad_sch file.
         uuids: List of UUIDs to delete.
 
-    Returns JSON with list of booleans indicating which were found and deleted.
+    Returns {results: [whether each was found and deleted], deleted_count}, plus
+    "open_ends" ([{x, y}], wire ends that now touch nothing) and
+    "junctions_removed" if there are any.
     """
     logger.info("schematic_delete_many: %d uuids", len(uuids))
-    results = schematic.delete_many(file_path, uuids)
-    return {"results": results, "deleted_count": sum(results)}
+    result = schematic.delete_items(file_path, uuids)
+    found = result.pop("found")
+    return {"results": found, "deleted_count": sum(found), **result}
 
 
 @mcp.tool()
@@ -288,7 +362,8 @@ def schematic_get_pin_positions(
         reference: Reference designator (e.g., "R1", "U1", "J1").
         unit: For multi-unit parts, only this unit (default: all placed units).
 
-    Returns JSON list of {pin_number, pin_name, unit, x, y} for each pin.
+    Returns JSON list of {pin_number, pin_name, unit, x, y} for each pin;
+    pin_name is "" for an unnamed pin.
     """
     logger.info("schematic_get_pin_positions: %s in %s", reference, file_path)
     pins = schematic.get_pin_positions(file_path, reference, unit)
@@ -358,21 +433,26 @@ def schematic_modify_lib_symbol_pin(
 
 
 @mcp.tool()
-def schematic_annotate(file_path: str) -> dict:
+def schematic_annotate(file_path: str, whole_design: bool = False) -> dict:
     """Assign reference designators to unannotated symbols.
 
     Finds all symbols with '?' in their reference (e.g., R?, C?, U?), and assigns
-    sequential numbers per prefix, avoiding numbers already in use. Units of a
+    the lowest numbers per prefix that no sheet of the design uses. Units of a
     multi-unit part (same lib_id and value) share one designator, like KiCad.
+    A sheet that is used more than once gets separate numbers for each use;
+    parts that lack one of them, and so show up twice under one reference, are
+    fixed too.
 
     Args:
         file_path: Path to the .kicad_sch file.
+        whole_design: Annotate every sheet of the design instead of only this
+            file (default false).
 
-    Returns JSON with changes made, e.g. {"changes": {"R": ["R1", "R2"], "C": ["C1"]}}.
+    Returns {"changes": {"R": ["R1", "R2"], "C": ["C1"]}}, plus "files" with the
+    files written if other sheets changed.
     """
     logger.info("schematic_annotate: %s", file_path)
-    result = schematic.annotate(file_path)
-    return result
+    return schematic.annotate(file_path, whole_design)
 
 
 @mcp.tool()
@@ -396,12 +476,16 @@ def schematic_move_symbol(
         unit: Which unit to move, required when a multi-unit part has several
               placed units.
 
-    The symbol's fields (reference, value text) move with it.
+    The symbol's fields (reference, value text) move and turn with it. Wires and
+    labels do not: redraw or delete the ones left behind. Pins that land on a
+    wire are connected to it.
 
-    Returns whether the symbol was found and moved.
+    Returns {moved}, false if there is no such symbol, plus, if there are any,
+    "disconnected_pins" ([{pin, x, y}], pins that were attached to something at
+    that old position), "open_ends" (wire ends now touching nothing),
+    "junctions_added" and "junctions_removed".
     """
-    ok = schematic.move_symbol(file_path, reference, x, y, rotation, unit)
-    return {"moved": ok}
+    return schematic.relocate_symbol(file_path, reference, x, y, rotation, unit)
 
 
 @mcp.tool()
@@ -487,8 +571,10 @@ def schematic_set_symbol_property(
     Preserves the property's position and effects. Creates the property if it
     doesn't exist (hidden by default).
 
-    If changing "Reference", the (instances ... reference ...) block is also
-    updated to match.
+    Changing "Reference" renames all units of the part, on other sheets too, and
+    fails if any sheet of the design uses the new one. In a sheet that is used
+    more than once, only the use that has this reference is renamed; all other
+    properties are shared by every use.
 
     Args:
         file_path: Path to the .kicad_sch file.
@@ -499,7 +585,8 @@ def schematic_set_symbol_property(
         unit: For multi-unit symbols, change only this unit. By default the change
               applies to all placed units; Reference always applies to all units.
 
-    Returns {updated, old_value, units} or {updated: false, error, [units]}.
+    Returns {updated, old_value, units} or {updated: false, error, [units]}, plus
+    "files" with the files written if a rename changed other sheets.
     """
     logger.info("schematic_set_symbol_property: %s.%s = %r", reference, property_name, value)
     result = schematic.set_symbol_property(file_path, reference, property_name, value, unit)
@@ -548,14 +635,19 @@ def schematic_list_symbols(file_path: str) -> dict:
 def schematic_rename_label(file_path: str, old_name: str, new_name: str) -> dict:
     """Rename all labels matching old_name to new_name, preserving UUIDs.
 
-    Affects both local labels and global labels.
+    Affects local, global and hierarchical labels and sheet pins in the file. A
+    sheet pin and the hierarchical label inside the sheet stay in step: the
+    other file is changed too, so the sheets stay connected.
 
     Args:
         file_path: Path to the .kicad_sch file.
         old_name: Current label text to match.
         new_name: New label text.
 
-    Returns {renamed: int} with the count of labels renamed.
+    Returns {renamed: int} with the count of labels and pins renamed, plus
+    "files" with the files written if others changed too, and
+    "global_label_remains_in" with other sheets that still have a global label
+    with the old name, which this file no longer connects to.
     """
     logger.info("schematic_rename_label: %r -> %r", old_name, new_name)
     result = schematic.rename_label(file_path, old_name, new_name)
