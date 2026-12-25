@@ -12,7 +12,7 @@ import re
 import uuid
 from pathlib import Path
 
-from . import library, validate
+from . import library, libtables, validate
 from .guard import SCHEMATIC, edits
 from .sexp_parser import (
     QuotedString,
@@ -276,7 +276,9 @@ def _get_or_create_lib_symbols(root: SexpList) -> SexpList:
     return lib_symbols
 
 
-def _ensure_lib_symbol(root: SexpList, lib_id: str) -> SexpList:
+def _ensure_lib_symbol(
+    root: SexpList, lib_id: str, project_dir: Path | None = None
+) -> SexpList:
     """Ensure the lib_symbols block contains the definition for lib_id.
 
     Loads it from KiCad's installed libraries if the schematic doesn't have
@@ -287,35 +289,38 @@ def _ensure_lib_symbol(root: SexpList, lib_id: str) -> SexpList:
     if existing is not None:
         return existing
 
-    symbol_def = _load_lib_symbol_from_disk(lib_id)
+    symbol_def = _load_lib_symbol_from_disk(lib_id, project_dir)
     if symbol_def is None:
-        raise ValueError(_missing_symbol_message(lib_id))
+        raise ValueError(_missing_symbol_message(lib_id, project_dir))
 
     _get_or_create_lib_symbols(root).children.append(symbol_def)
     return symbol_def
 
 
-def _missing_symbol_message(lib_id: str) -> str:
+def _missing_symbol_message(lib_id: str, project_dir: Path | None = None) -> str:
     msg = (
         f"Symbol {lib_id!r} not found in the schematic or in the KiCad symbol "
         f"libraries at {library.symbol_dir()}."
     )
     if ":" in lib_id:
         lib_name, name = lib_id.split(":", 1)
+        msg += libtables.missing_library_hint("symbol", lib_id, project_dir)
         if lib_name == "power" and not name.startswith(("+", "-")):
             alt = f"power:+{name}"
-            if _load_lib_symbol_from_disk(alt) is not None:
+            if _load_lib_symbol_from_disk(alt, project_dir) is not None:
                 return msg + f" Did you mean {alt!r}?"
     msg += " Use list_symbols to search, or schematic_add_lib_symbol for a custom part."
     return msg
 
 
-def _load_lib_symbol_from_disk(lib_id: str) -> SexpList | None:
-    """Load a self-contained symbol definition from KiCad's installed libraries."""
+def _load_lib_symbol_from_disk(
+    lib_id: str, project_dir: Path | None = None
+) -> SexpList | None:
+    """Load a self-contained symbol definition from the libraries the project sees."""
     if ":" not in lib_id:
         return None
     lib_name, symbol_name = lib_id.split(":", 1)
-    symbol = library.load_symbol(lib_name, symbol_name)
+    symbol = library.load_symbol(lib_name, symbol_name, project_dir)
     if symbol is None:
         return None
     # Re-tag with full lib_id for the schematic's lib_symbols block
@@ -574,7 +579,7 @@ def place_symbol(
     y = _snap(y, True, "y")
 
     root = _load_or_create(file_path)
-    lib_sym = _ensure_lib_symbol(root, lib_id)
+    lib_sym = _ensure_lib_symbol(root, lib_id, Path(file_path).parent)
     _check_unit(lib_sym, lib_id, unit)
 
     if "?" not in reference:
@@ -689,11 +694,12 @@ def add_global_label(
 
 
 def _add_power_symbol_to_root(
-    root: SexpList, project: str, name: str, x: float, y: float, rotation: float
+    root: SexpList, project: str, name: str, x: float, y: float, rotation: float,
+    project_dir: Path | None = None,
 ) -> str:
     rotation = validate.right_angle(rotation)
     power_lib_id = f"power:{name}"
-    lib_sym = _ensure_lib_symbol(root, power_lib_id)
+    lib_sym = _ensure_lib_symbol(root, power_lib_id, project_dir)
     node = _build_symbol_node(
         root, lib_sym, power_lib_id, "#PWR?", name, "", x, y, rotation, 1, project,
     )
@@ -709,6 +715,7 @@ def add_power_symbol(
     root = _load(file_path)
     sym_uuid = _add_power_symbol_to_root(
         root, _get_project_name(file_path), name, _snap(x, snap, "x"), _snap(y, snap, "y"), rotation,
+        Path(file_path).parent,
     )
     write_file(file_path, root)
     return sym_uuid
@@ -1284,6 +1291,7 @@ def add_power_symbols_batch(
         _add_power_symbol_to_root(
             root, project, validate.field(sym, "name", f"symbols[{i}]"),
             *_item_position(sym, f"symbols[{i}]", snap), sym.get("rotation", 0),
+            Path(file_path).parent,
         )
         for i, sym in enumerate(symbols)
     ]
