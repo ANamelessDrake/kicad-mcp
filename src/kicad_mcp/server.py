@@ -15,8 +15,8 @@ from pathlib import Path
 from mcp.server.fastmcp import Image
 
 from . import (
-    autowire, board_read, board_repair, bom, checks, cli, jlcpcb, libinfo, library, libtables,
-    netlist, netquery, pcb, project, render, routing, schematic, sheet_items, sheets, sync,
+    autowire, board_read, board_repair, bom, checks, cli, fab, jlcpcb, libinfo, library,
+    libtables, netlist, netquery, newproject, pcb, project, render, routing, schematic, sheet_items, sheets, sync,
 )
 from .threaded_mcp import ThreadedFastMCP
 
@@ -1443,6 +1443,140 @@ def pcb_place_footprint_array(
         radius, rotation, layer, start_index,
     )
     return {"uuids": uuids, "count": len(uuids)}
+
+
+@mcp.tool()
+def project_create(
+    file_path: str,
+    copper_layers: int = 2,
+    board_width: float | None = None,
+    board_height: float | None = None,
+    outline_points: list[list[float]] | None = None,
+    fab_preset: str | None = None,
+) -> dict:
+    """Create a KiCad project: .kicad_pro, an empty schematic and an empty board.
+
+    Args:
+        file_path: Path of the .kicad_pro to create; the schematic and board get
+            the same name. The folder is created if it doesn't exist.
+        copper_layers: 2 (default), 4, 6, ... up to 32. More than 2 needs the
+            pcbnew Python module.
+        board_width, board_height: Size in mm of a rectangular board outline
+            with its top left corner at (50, 50). Give both or neither.
+        outline_points: Corners [[x, y], ...] in mm of another outline instead.
+        fab_preset: Start with a manufacturer's limits as board constraints; see
+            project_apply_fab_preset for the names.
+
+    Fails without changing anything if one of the three files exists. Returns
+    the paths of the project, schematic and board.
+    """
+    logger.info("project_create: %s", file_path)
+    if (board_width is None) != (board_height is None):
+        raise ValueError("Give both board_width and board_height, or neither.")
+    outline = [tuple(p) for p in outline_points] if outline_points is not None else None
+    if board_width is not None:
+        if outline is not None:
+            raise ValueError("Give either a board size or outline_points, not both.")
+        outline = newproject.rectangle(board_width, board_height)
+    return newproject.create_project(file_path, copper_layers, outline, fab_preset)
+
+
+@mcp.tool()
+def project_add_library(
+    file_path: str,
+    library_path: str,
+    name: str | None = None,
+    description: str = "",
+    replace: bool = False,
+) -> dict:
+    """Register a symbol or footprint library in the project's library table.
+
+    Its items can then be used as "name:item", here and in KiCad. KiCad has to
+    reopen the project to see it.
+
+    Args:
+        file_path: Path to the .kicad_pro, .kicad_pcb or .kicad_sch file.
+        library_path: A .kicad_sym file or a .pretty folder. Inside the project
+            or relative to its folder, it is stored with ${KIPRJMOD} so that the
+            project can be moved.
+        name: Nickname (default: the file name without suffix).
+        description: Text for KiCad's library manager.
+        replace: Let an existing nickname in this table point to this library.
+            Otherwise that is an error.
+
+    Returns status ("added", "replaced" or "unchanged"), kind, name, uri, table,
+    and a note if it hides one of KiCad's own libraries.
+    """
+    logger.info("project_add_library: %s", library_path)
+    return newproject.add_library(file_path, library_path, name, description, replace)
+
+
+@mcp.tool()
+def project_delete_net_class(file_path: str, name: str) -> dict:
+    """Delete a net class. Its nets go back to the Default class.
+
+    Args:
+        file_path: Path to the .kicad_pro, .kicad_pcb or .kicad_sch file.
+        name: Net class name. "Default" can't be deleted.
+
+    Returns the name and the net-name patterns that were assigned to it.
+    """
+    logger.info("project_delete_net_class: %s", name)
+    return project.delete_net_class(file_path, name)
+
+
+@mcp.tool()
+def project_get_design_rules(file_path: str) -> dict:
+    """Read the board-wide constraints (KiCad Board Setup > Constraints).
+
+    Args:
+        file_path: Path to the .kicad_pro, .kicad_pcb or .kicad_sch file.
+
+    Returns rules, with a value for every key project_set_design_rules accepts
+    (mm; min_resolved_spokes is a count), and defaults: the keys that the
+    project doesn't set, for which KiCad's default is given.
+    """
+    return project.get_design_rules(file_path)
+
+
+@mcp.tool()
+def project_apply_fab_preset(file_path: str, preset: str) -> dict:
+    """Set the board constraints to a manufacturer's limits, for DRC to check.
+
+    Presets (1 oz copper, limits without surcharge, from
+    https://jlcpcb.com/capabilities/pcb-capabilities on 2026-12-24):
+    - "jlcpcb-2layer": track and clearance 0.1 mm
+    - "jlcpcb-4layer": track and clearance 0.09 mm (4 or more layers)
+    Both: hole 0.2, via 0.45, hole to hole 0.2, hole to copper 0.2, copper to
+    edge 0.2, silkscreen to pad 0.15, text 1.0 high and 0.15 thick.
+
+    These are limits, not recommended values, and overwrite the constraints of
+    the same name. Net classes and other constraints stay as they are.
+
+    Args:
+        file_path: Path to the .kicad_pro, .kicad_pcb or .kicad_sch file.
+        preset: Name of the preset.
+
+    Returns the constraints now stored, net_classes_below_limits ([{net_class,
+    setting, value, minimum}]) and notes on limits KiCad can't express this way.
+    """
+    logger.info("project_apply_fab_preset: %s", preset)
+    return fab.apply_preset(file_path, preset)
+
+
+@mcp.tool()
+def project_get_custom_rules(file_path: str) -> dict:
+    """Read the project's custom DRC rules (<project>.kicad_dru).
+
+    To change one rule, edit text and pass all of it to project_set_custom_rules.
+
+    Args:
+        file_path: Path to the .kicad_pro, .kicad_pcb or .kicad_sch file.
+
+    Returns path, exists, text (the whole file) and rules ([{name, condition,
+    layer, severity, constraints}]; only what a rule has).
+    """
+    return project.get_custom_rules(file_path)
 
 
 @mcp.tool()
