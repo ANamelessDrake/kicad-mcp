@@ -95,7 +95,7 @@ def test_compact_netlist(tmp_path):
     path = tmp_path / "n.kicad_sch"
     schematic.place_symbol(str(path), "Device:R", "R1", "10k", "", 63.5, 63.5)
     schematic.place_symbol(str(path), "Device:LED", "D1", "red", "", 88.9, 63.5)
-    (cathode,) = [p for p in schematic.get_pin_positions(str(path), "D1") if p["number"] == "1"]
+    (cathode,) = [p for p in schematic.get_pin_positions(str(path), "D1") if p["pin_number"] == "1"]
     schematic.add_label(str(path), "SDA", 63.5, 59.69)
     schematic.add_label(str(path), "SDA", cathode["x"], cathode["y"])
 

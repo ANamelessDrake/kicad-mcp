@@ -613,7 +613,7 @@ def schematic_export_image(
         output_dir: Directory for the files, one per sheet, named after it.
         format: "png" (default; needs rsvg-convert, ImageMagick or Inkscape) or "svg".
         dpi: Resolution of PNG files, 10-2400 (default 200). Lowered if needed
-            to keep the longest side within 8000 pixels.
+            to stay within 8000 pixels a side and 16 megapixels.
         pages: Page numbers to export, 1 = root sheet (default: all sheets).
         region: Only show [x1, y1, x2, y2] in mm, in schematic coordinates; use
             it with pages to zoom in on small text.
@@ -1274,7 +1274,7 @@ def pcb_export_image(
             Default: B.Cu, F.Cu, F.SilkS, Edge.Cuts. For the back of a board
             use ["B.Cu", "B.SilkS", "Edge.Cuts"] with mirror=true.
         dpi: Resolution of a PNG file, 10-2400 (default 300). Lowered if needed
-            to keep the longest side within 8000 pixels.
+            to stay within 8000 pixels a side and 16 megapixels.
         region: Only show [x1, y1, x2, y2] in mm, in board coordinates, to zoom in.
         margin: Space around the board outline in mm (default 5). Ignored with
             region, or if the board has no outline (then everything is shown).

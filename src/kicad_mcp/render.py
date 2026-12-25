@@ -19,6 +19,8 @@ from .sexp_parser import SexpList, parse_file
 DARK_BACKGROUND = "#001023"
 BOARD_IMAGE_LAYERS = ("B.Cu", "F.Cu", "F.SilkS", "Edge.Cuts")  # last is on top
 MAX_FILE_PX = 8000     # longest side of a PNG file, whatever the dpi
+# ImageMagick needs about 28 bytes per pixel, so this keeps it near 450 MB
+MAX_FILE_AREA_PX = 16_000_000
 PREVIEW_PX = 1568      # longest side of an image returned to the model
 MAX_PREVIEW_BYTES = 3_500_000
 MIN_DPI, MAX_DPI = 10, 2400
@@ -55,7 +57,7 @@ def _converter_command(
         return [exe, "--export-type=png", f"--export-filename={png}", f"--export-dpi={dpi:.3f}",
                 f"--export-background={background}", "--export-background-opacity=1", svg]
     return [exe, "-background", background, "-density", f"{dpi:.3f}", svg,
-            "-alpha", "remove", "-alpha", "off", "-depth", "8", png]
+            "-alpha", "remove", "-alpha", "off", f"PNG24:{png}"]
 
 
 def _png_size(path: str | Path) -> tuple[int, int]:
@@ -68,7 +70,9 @@ def _png_size(path: str | Path) -> tuple[int, int]:
 
 def svg_to_png(svg_path: str, png_path: str, dpi: float, background: str = "#FFFFFF",
                max_px: int = MAX_FILE_PX) -> dict:
-    """Rasterize an SVG. Lowers dpi if the longest side would exceed max_px.
+    """Rasterize an SVG, at a lower dpi if it would get too large.
+
+    The limits are max_px for the longest side and MAX_FILE_AREA_PX in total.
 
     Returns {dpi, width_px, height_px} as actually used.
     Raises RuntimeError if no converter is installed or it fails.
@@ -79,7 +83,9 @@ def svg_to_png(svg_path: str, png_path: str, dpi: float, background: str = "#FFF
             "PNG output needs an SVG converter: install librsvg (rsvg-convert), "
             "ImageMagick (magick) or Inkscape. SVG output works without one.")
     x1, y1, x2, y2 = _svg_box(Path(svg_path).read_text(encoding="utf-8"))
-    dpi = min(dpi, max_px * 25.4 / max(x2 - x1, y2 - y1))
+    width_in, height_in = (x2 - x1) / 25.4, (y2 - y1) / 25.4
+    dpi = min(dpi, max_px / max(width_in, height_in),
+              math.sqrt(MAX_FILE_AREA_PX / (width_in * height_in)))
     Path(png_path).unlink(missing_ok=True)
     cmd = _converter_command(*converter, svg_path, png_path, dpi, background)
     try:

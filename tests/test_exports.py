@@ -44,7 +44,7 @@ def board4(tmp_path):
     assert n == 1
     path.write_text(text)
     for layer, y in (("F.Cu", 55), ("In1.Cu", 65), ("In2.Cu", 75)):
-        pcb.add_trace(str(path), 105, y, 135, y, 0.5, layer, "")
+        pcb.add_trace(str(path), "SIG", layer, 0.5, [(105, y), (135, y)])
     return path
 
 
@@ -133,7 +133,7 @@ def test_silkscreen_is_drawn_over_copper(board4, tmp_path):
 @needs_svg_converter
 def test_mirror_and_region(board4, tmp_path):
     png = tmp_path / "b.png"
-    pcb.add_trace(str(board4), 105, 58, 110, 58, 0.5, "B.Cu", "")
+    pcb.add_trace(str(board4), "SIG", "B.Cu", 0.5, [(105, 58), (110, 58)])
     render.board_image(str(board4), str(png), ["B.Cu"], dpi=127, region=[140, 80, 100, 50],
                        mirror=True, background="white", preview=False)
     row = _png_pixels(png)[40]
@@ -148,6 +148,10 @@ def test_png_size_is_capped(board4, tmp_path, monkeypatch):
     monkeypatch.setattr(render.svg_to_png, "__defaults__", ("#FFFFFF", 300))
     info, _ = render.board_image(str(board4), str(tmp_path / "b.png"), dpi=2400, preview=False)
     assert abs(info["width_px"] - 300) <= 1 and info["dpi"] < 200
+    monkeypatch.undo()
+    monkeypatch.setattr(render, "MAX_FILE_AREA_PX", 40_000)
+    info, _ = render.board_image(str(board4), str(tmp_path / "b.png"), dpi=2400, preview=False)
+    assert 38_000 < info["width_px"] * info["height_px"] < 41_000
     with pytest.raises(ValueError, match="dpi"):
         render.board_image(str(board4), str(tmp_path / "b.png"), dpi=0)
 
@@ -281,7 +285,7 @@ def test_3d_format_is_validated(tmp_path):
 def _file_functions(paths):
     functions = {}
     for path in paths:
-        m = re.search(r"TF\.FileFunction,([^*]+)\*", open(path).read())
+        m = re.search(r"TF\.FileFunction,([^*\n]+)", open(path).read())
         if m:
             functions[m[1]] = path
     return functions
@@ -292,7 +296,7 @@ def _file_functions(paths):
 def test_gerbers_are_the_fabrication_layers(board4, tmp_path):
     files = cli.export_gerbers(str(board4), str(tmp_path / "g"))
     functions = _file_functions(files)
-    drill = [f for f in functions if "Plated" in f]
+    drill = [f for f in functions if "Plat" in f]
     assert len(drill) == 1
     assert set(functions) - set(drill) == {
         "Copper,L1,Top", "Copper,L2,Inr", "Copper,L3,Inr", "Copper,L4,Bot",
