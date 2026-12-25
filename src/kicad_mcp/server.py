@@ -10,11 +10,13 @@ import os
 import signal
 import sys
 from dataclasses import asdict
+from pathlib import Path
 
 from mcp.server.fastmcp import Image
 
 from . import (
-    bom, checks, cli, jlcpcb, library, netlist, pcb, project, render, schematic,
+    bom, checks, cli, jlcpcb, libinfo, library, libtables, netlist, pcb, project, render,
+    schematic,
 )
 from .threaded_mcp import ThreadedFastMCP
 
@@ -1419,30 +1421,152 @@ def pcb_export_manufacturing(
 # ── Utility Tools ────────────────────────────────────────────────────────────
 
 
+def _project_dir(project_path: str | None) -> Path | None:
+    """Turn a tool's optional project path into the project's directory."""
+    if project_path is None:
+        return None
+    path = Path(project_path).expanduser()
+    if not path.exists():
+        raise ValueError(f"project_path {project_path!r} does not exist.")
+    return libtables.find_project_dir(path)
+
+
+def _search_libraries(
+    kind: str, key: str, query: str, limit: int, project_path: str | None
+) -> dict:
+    found = library.search_library(kind, query, limit, _project_dir(project_path))
+    result = {key: found["results"], "total": found["total"], "truncated": found["truncated"]}
+    if found["problems"]:
+        result["library_problems"] = found["problems"]
+    return result
+
+
 @mcp.tool()
-def list_symbols(query: str) -> dict:
-    """Search KiCad's symbol libraries for a component.
+def list_symbols(query: str, limit: int = 100, project_path: str | None = None) -> dict:
+    """Search symbol libraries by name, description and keywords.
 
     Args:
-        query: Search query (e.g., "2N7000", "resistor", "STM32").
+        query: Space-separated terms (e.g., "2N7000", "dual opamp",
+            "n-channel mosfet sot-23"). Every term must match, in any order.
+        limit: Maximum number of results (default 100).
+        project_path: Project folder, or any file in it. Also searches the
+            libraries in the project's sym-lib-table. Without it, only the
+            user's global table and KiCad's installed libraries are searched.
 
-    Returns a list of matching library symbol IDs.
+    Returns {symbols: ["Device:R", ...], total, truncated}, best match first
+    (exact name, then names starting with the query, then other names, then
+    description matches). total counts all matches; truncated is true when
+    limit cut the list. library_problems appears when project libraries could
+    not be searched. Use get_symbol_info for pins and details.
     """
-    results = library.list_library_symbols(query)
-    return {"symbols": results}
+    return _search_libraries("symbol", "symbols", query, limit, project_path)
 
 
 @mcp.tool()
-def list_footprints(query: str) -> dict:
-    """Search KiCad's footprint libraries.
+def list_footprints(query: str, limit: int = 100, project_path: str | None = None) -> dict:
+    """Search footprint libraries by name, description and tags.
 
     Args:
-        query: Search query (e.g., "R_0603", "QFP", "SOT-23").
+        query: Space-separated terms (e.g., "R_0603", "resistor 0603",
+            "QFP 48 0.5mm"). Every term must match, in any order.
+        limit: Maximum number of results (default 100).
+        project_path: Project folder, or any file in it. Also searches the
+            libraries in the project's fp-lib-table. Without it, only the
+            user's global table and KiCad's installed libraries are searched.
 
-    Returns a list of matching library footprint IDs.
+    Returns {footprints: ["Resistor_SMD:R_0603_1608Metric", ...], total,
+    truncated}, best match first. total counts all matches; truncated is true
+    when limit cut the list. library_problems appears when project libraries
+    could not be searched. Use get_footprint_info for pads and size.
     """
-    results = library.list_library_footprints(query)
-    return {"footprints": results}
+    return _search_libraries("footprint", "footprints", query, limit, project_path)
+
+
+@mcp.tool()
+def get_symbol_info(
+    lib_id: str, project_path: str | None = None, include_alternates: bool = False
+) -> dict:
+    """Describe a library symbol (pins, units, fields) without placing it.
+
+    Args:
+        lib_id: Library symbol ID (e.g., "Amplifier_Operational:LM358").
+        project_path: Project folder, or any file in it, to use the project's
+            own libraries too.
+        include_alternates: List each pin's alternate functions (long for
+            microcontrollers). By default only their number is given.
+
+    Returns description, keywords, datasheet, footprint (the default, often
+    empty), footprint_filters (wildcards for suitable footprint names),
+    reference_prefix, value, is_power, unit_count, unit_names, pin_count
+    (distinct pin numbers), other_properties, library_path, library_source
+    and pins: [{number, name, type, unit, x, y, rotation}].
+
+    Pin positions are the connection points in mm relative to the symbol
+    origin with Y pointing UP (on a schematic sheet Y points down; use
+    schematic_get_pin_positions for placed symbols). unit 0 means the pin
+    belongs to every unit. hidden, alternate_count (or alternates) and
+    body_style (2 = alternate drawing) appear only when they apply. Derived symbols are resolved.
+
+    Fails with the reason and similar names if the symbol is not found.
+    """
+    return libinfo.symbol_info(lib_id, _project_dir(project_path), include_alternates)
+
+
+@mcp.tool()
+def get_footprint_info(lib_id: str, project_path: str | None = None) -> dict:
+    """Describe a library footprint (pads, size, 3D models) without placing it.
+
+    Args:
+        lib_id: Library footprint ID (e.g., "Resistor_SMD:R_0603_1608Metric").
+        project_path: Project folder, or any file in it, to use the project's
+            own libraries too.
+
+    All dimensions are in mm relative to the footprint origin, Y pointing down.
+    Returns description, tags, attributes (e.g. "smd", "through_hole"),
+    pad_count (distinct pad numbers), library_path, library_source and:
+      pads: [{number, type, shape, x, y, rotation (degrees), width, height,
+        layers}], plus drill {shape, width, height}, shape_offset and
+        corner_ratio where they apply. width and height are before rotation.
+      courtyard, courtyard_back, body: {x_min, y_min, x_max, y_max, width,
+        height} of the outlines on F.CrtYd, B.CrtYd and F.Fab, measured to
+        line centres; null when the layer has no outline.
+      models: [{path, resolved_path, exists}].
+
+    Fails with the reason and similar names if the footprint is not found.
+    """
+    return libinfo.footprint_info(lib_id, _project_dir(project_path))
+
+
+@mcp.tool()
+def list_libraries(
+    kind: str = "all",
+    source: str = "all",
+    query: str = "",
+    project_path: str | None = None,
+) -> dict:
+    """List the symbol and footprint libraries available, with any problems.
+
+    Args:
+        kind: "symbol", "footprint" or "all" (default).
+        source: "project" (the project's library tables), "global" (the
+            user's KiCad tables), "installed" (found in KiCad's library
+            folder but in no table, so KiCad itself does not offer them), or
+            "all" (default; several hundred entries).
+        query: Only libraries whose name or description has all these terms.
+        project_path: Project folder, or any file in it. Without it, project
+            libraries are not listed.
+
+    Returns symbol_libraries and footprint_libraries: [{name, source, path}]
+    plus description and, when they apply, type (if not KiCad), warning, and
+    problem: why the library cannot be used (disabled, missing file, undefined
+    path variable, unsupported type such as Eagle, or hidden by an earlier
+    entry with the same name). Also project_dir, global_table_dir, the
+    installed library folders and table_problems (tables that can't be read).
+
+    As in KiCad, the project's entry for a name wins over the global one,
+    even when it is disabled or broken.
+    """
+    return libinfo.list_libraries(kind, source, query, _project_dir(project_path))
 
 
 @mcp.tool()

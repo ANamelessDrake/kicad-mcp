@@ -12,7 +12,7 @@ import re
 import uuid
 from pathlib import Path
 
-from . import guard, library, validate
+from . import guard, library, libtables, validate
 from .guard import BOARD, edits
 from .sexp_parser import (
     QuotedString,
@@ -651,7 +651,9 @@ def _place_footprint_in_root(
     if fp_node is None:
         raise ValueError(
             f"Footprint {footprint_lib!r} not found in the KiCad footprint libraries "
-            f"at {library.footprint_dir()}. Use list_footprints to search."
+            f"at {library.footprint_dir()}."
+            f"{libtables.missing_library_hint('footprint', footprint_lib, project_dir)}"
+            " Use list_footprints to search."
         )
 
     fp_uuid = _new_uuid()
