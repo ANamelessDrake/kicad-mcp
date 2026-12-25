@@ -12,13 +12,14 @@ import re
 import uuid
 from pathlib import Path
 
-from . import library
+from . import library, validate
+from .guard import SCHEMATIC, edits
 from .sexp_parser import (
     QuotedString,
     SexpList,
     escape_sexp_string as esc,
+    load_design,
     parse,
-    parse_file,
     write_file,
 )
 from .types import LabelInfo, PinInfo, Point, SchematicData, SymbolInstance, WireInfo
@@ -51,8 +52,17 @@ def _snap_to_grid(value: float, grid: float = _GRID) -> float:
     return round(round(value / grid) * grid, 4)
 
 
-def _snap(value: float, snap: bool) -> float:
+def _snap(value: float, snap: bool, name: str = "Coordinate") -> float:
+    value = validate.coordinate(value, name, validate.SCHEMATIC_LIMIT_MM)
     return _snap_to_grid(value) if snap else round(value, 4)
+
+
+def _item_position(item: dict, what: str, snap: bool) -> tuple[float, float]:
+    """Read and snap the x and y of one entry in a batch call."""
+    return (
+        _snap(validate.field(item, "x", what), snap, f"{what} x"),
+        _snap(validate.field(item, "y", what), snap, f"{what} y"),
+    )
 
 
 def _get_schematic_uuid(root: SexpList) -> str:
@@ -103,9 +113,13 @@ def _make_empty_schematic() -> SexpList:
     )
 
 
+def _load(file_path: str) -> SexpList:
+    return load_design(file_path, SCHEMATIC)
+
+
 def _load_or_create(file_path: str) -> SexpList:
     if Path(file_path).exists():
-        return parse_file(file_path)
+        return _load(file_path)
     return _make_empty_schematic()
 
 
@@ -175,7 +189,7 @@ def _symbol_name(lib_id: str) -> str:
 
 def read_schematic(file_path: str) -> SchematicData:
     """Read and parse a .kicad_sch file into structured data."""
-    root = parse_file(file_path)
+    root = _load(file_path)
     data = SchematicData()
 
     for sym in root.find_all("symbol"):
@@ -537,6 +551,7 @@ def _check_unit(lib_sym: SexpList, lib_id: str, unit: int) -> None:
         )
 
 
+@edits(SCHEMATIC, create=True)
 def place_symbol(
     file_path: str,
     lib_id: str,
@@ -554,8 +569,9 @@ def place_symbol(
     or the same reference and unit are already placed.
     """
     _split_lib_id(lib_id)
-    x = _snap_to_grid(x)
-    y = _snap_to_grid(y)
+    rotation = validate.right_angle(rotation)
+    x = _snap(x, True, "x")
+    y = _snap(y, True, "y")
 
     root = _load_or_create(file_path)
     lib_sym = _ensure_lib_symbol(root, lib_id)
@@ -578,18 +594,19 @@ def place_symbol(
     return str(sym_node.find("uuid").children[1])
 
 
+@edits(SCHEMATIC)
 def add_wire(file_path: str, points: list[tuple[float, float]], snap: bool = True) -> str:
     """Add a wire to the schematic. Returns the UUID of the last segment.
 
     KiCad wires are always 2-point segments, so a multi-point path is split
     into consecutive 2-point wires. Zero-length segments are rejected.
     """
-    if len(points) < 2:
-        raise ValueError("A wire requires at least 2 points.")
+    points = [
+        (_snap(x, snap), _snap(y, snap))
+        for x, y in validate.points(points, 2, "A wire", validate.SCHEMATIC_LIMIT_MM)
+    ]
 
-    points = [(_snap(x, snap), _snap(y, snap)) for x, y in points]
-
-    root = _load_or_create(file_path)
+    root = _load(file_path)
 
     last_uuid = ""
     for i in range(len(points) - 1):
@@ -613,25 +630,37 @@ def add_wire(file_path: str, points: list[tuple[float, float]], snap: bool = Tru
     return last_uuid
 
 
+def _label_justify(rotation: int) -> str:
+    """Horizontal justification KiCad pairs with a label angle.
+
+    KiCad draws 0 and 180 (and 90 and 270) alike and takes the side the text
+    extends to from the justification, so the two must agree.
+    """
+    return "right" if rotation in (180, 270) else "left"
+
+
 def _label_node(name: str, x: float, y: float, rotation: float) -> SexpList:
+    rotation = validate.right_angle(rotation)
     return parse(
         f'(label "{esc(name)}" (at {x} {y} {rotation}) '
-        f'(effects (font (size 1.27 1.27)) (justify left bottom)) '
+        f'(effects (font (size 1.27 1.27)) (justify {_label_justify(rotation)} bottom)) '
         f'(uuid "{_new_uuid()}"))'
     )
 
 
+@edits(SCHEMATIC)
 def add_label(
     file_path: str, name: str, x: float, y: float, rotation: float = 0, snap: bool = True
 ) -> str:
     """Add a net label to the schematic. Returns the UUID."""
-    root = _load_or_create(file_path)
-    node = _label_node(name, _snap(x, snap), _snap(y, snap), rotation)
+    root = _load(file_path)
+    node = _label_node(name, _snap(x, snap, "x"), _snap(y, snap, "y"), rotation)
     _insert_item(root, node)
     write_file(file_path, root)
     return str(node.find("uuid").children[1])
 
 
+@edits(SCHEMATIC)
 def add_global_label(
     file_path: str, name: str, x: float, y: float, rotation: float = 0,
     snap: bool = True, shape: str = "input",
@@ -639,15 +668,17 @@ def add_global_label(
     """Add a global label to the schematic. Returns the UUID."""
     if shape not in ("input", "output", "bidirectional", "tri_state", "passive"):
         raise ValueError(f"Invalid global label shape {shape!r}.")
-    x = _snap(x, snap)
-    y = _snap(y, snap)
+    rotation = validate.right_angle(rotation)
+    x = _snap(x, snap, "x")
+    y = _snap(y, snap, "y")
 
-    root = _load_or_create(file_path)
+    root = _load(file_path)
 
     lbl_uuid = _new_uuid()
     lbl_sexp = (
         f'(global_label "{esc(name)}" (shape {shape}) (at {x} {y} {rotation}) '
-        f'(effects (font (size 1.27 1.27)) (justify left)) (uuid "{lbl_uuid}") '
+        f'(effects (font (size 1.27 1.27)) (justify {_label_justify(rotation)})) '
+        f'(uuid "{lbl_uuid}") '
         f'(property "Intersheetrefs" "${{INTERSHEET_REFS}}" (at {x} {y} 0) '
         f'(effects (font (size 1.27 1.27)) (hide yes))))'
     )
@@ -660,6 +691,7 @@ def add_global_label(
 def _add_power_symbol_to_root(
     root: SexpList, project: str, name: str, x: float, y: float, rotation: float
 ) -> str:
+    rotation = validate.right_angle(rotation)
     power_lib_id = f"power:{name}"
     lib_sym = _ensure_lib_symbol(root, power_lib_id)
     node = _build_symbol_node(
@@ -669,13 +701,14 @@ def _add_power_symbol_to_root(
     return str(node.find("uuid").children[1])
 
 
+@edits(SCHEMATIC)
 def add_power_symbol(
     file_path: str, name: str, x: float, y: float, rotation: float = 0, snap: bool = True
 ) -> str:
     """Add a power port symbol (GND, +3V3, +5V, etc.) to the schematic. Returns the UUID."""
-    root = _load_or_create(file_path)
+    root = _load(file_path)
     sym_uuid = _add_power_symbol_to_root(
-        root, _get_project_name(file_path), name, _snap(x, snap), _snap(y, snap), rotation,
+        root, _get_project_name(file_path), name, _snap(x, snap, "x"), _snap(y, snap, "y"), rotation,
     )
     write_file(file_path, root)
     return sym_uuid
@@ -685,15 +718,17 @@ def _no_connect_node(x: float, y: float) -> SexpList:
     return parse(f'(no_connect (at {x} {y}) (uuid "{_new_uuid()}"))')
 
 
+@edits(SCHEMATIC)
 def add_no_connect(file_path: str, x: float, y: float, snap: bool = True) -> str:
     """Add a no-connect flag at a pin position. Returns the UUID."""
-    root = _load_or_create(file_path)
-    node = _no_connect_node(_snap(x, snap), _snap(y, snap))
+    root = _load(file_path)
+    node = _no_connect_node(_snap(x, snap, "x"), _snap(y, snap, "y"))
     _insert_item(root, node)
     write_file(file_path, root)
     return str(node.find("uuid").children[1])
 
 
+@edits(SCHEMATIC)
 def add_no_connects_batch(
     file_path: str, positions: list[dict], snap: bool = True
 ) -> list[str]:
@@ -702,11 +737,11 @@ def add_no_connects_batch(
     Each dict should have: x (float), y (float).
     Returns list of UUIDs.
     """
-    root = _load_or_create(file_path)
+    root = _load(file_path)
 
     uuids: list[str] = []
-    for pos in positions:
-        node = _no_connect_node(_snap(pos["x"], snap), _snap(pos["y"], snap))
+    for i, pos in enumerate(positions):
+        node = _no_connect_node(*_item_position(pos, f"positions[{i}]", snap))
         _insert_item(root, node)
         uuids.append(str(node.find("uuid").children[1]))
 
@@ -732,6 +767,7 @@ def _select_unit(matches: list[SexpList], reference: str, unit: int | None) -> S
     return matches[0]
 
 
+@edits(SCHEMATIC)
 def move_symbol(
     file_path: str,
     reference: str,
@@ -745,9 +781,9 @@ def move_symbol(
     The symbol's fields (Reference, Value, ...) move with it. For multi-unit
     parts, `unit` selects which placed unit to move.
     """
-    x = _snap_to_grid(x)
-    y = _snap_to_grid(y)
-    root = parse_file(file_path)
+    x = _snap(x, True, "x")
+    y = _snap(y, True, "y")
+    root = _load(file_path)
 
     matches = _find_symbol_instances(root, reference)
     if not matches:
@@ -755,7 +791,7 @@ def move_symbol(
     sym = _select_unit(matches, reference, unit)
 
     old_x, old_y, old_rot = _read_at(sym)
-    new_rot = old_rot if rotation is None else rotation
+    new_rot = old_rot if rotation is None else validate.right_angle(rotation)
     at_node = sym.find("at")
     if at_node is None:
         sym.children.insert(2, parse(f"(at {x} {y} {new_rot})"))
@@ -774,6 +810,7 @@ def move_symbol(
     return True
 
 
+@edits(SCHEMATIC, create=True)
 def add_lib_symbol(
     file_path: str,
     lib_id: str,
@@ -808,8 +845,14 @@ def add_lib_symbol(
                 f"Invalid pin type {ptype!r} for pin {pin['number']}; "
                 f"valid types: {', '.join(sorted(PIN_TYPES))}."
             )
-        if float(pin.get("rotation", 0)) % 360 not in (0, 90, 180, 270):
+        for key in ("x", "y"):
+            validate.coordinate(pin.get(key, 0), f"Pin {pin['number']} {key}",
+                                validate.SCHEMATIC_LIMIT_MM)
+        if validate.number(pin.get("rotation", 0), "Pin rotation") % 360 not in (0, 90, 180, 270):
             raise ValueError(f"Pin {pin['number']} rotation must be 0, 90, 180 or 270.")
+    for key in ("x1", "y1", "x2", "y2"):
+        validate.coordinate((rectangle or {}).get(key, 0), f"rectangle {key}",
+                            validate.SCHEMATIC_LIMIT_MM)
 
     root = _load_or_create(file_path)
     lib_symbols = _get_or_create_lib_symbols(root)
@@ -917,6 +960,7 @@ def _set_instance_reference(sym: SexpList, reference: str) -> None:
                     ref_node.children[1] = QuotedString(reference)
 
 
+@edits(SCHEMATIC)
 def set_symbol_property(
     file_path: str, reference: str, property_name: str, value: str, unit: int | None = None
 ) -> dict:
@@ -929,7 +973,7 @@ def set_symbol_property(
 
     Returns {updated: True, old_value, units} or {updated: False, error}.
     """
-    root = parse_file(file_path)
+    root = _load(file_path)
     matches = _find_symbol_instances(root, reference)
 
     if not matches:
@@ -962,11 +1006,12 @@ def set_symbol_property(
     }
 
 
+@edits(SCHEMATIC)
 def set_lib_symbol_property(
     file_path: str, lib_id: str, property_name: str, value: str
 ) -> dict:
     """Set a property on a lib_symbols definition (the default for new instances)."""
-    root = parse_file(file_path)
+    root = _load(file_path)
     if root.find("lib_symbols") is None:
         return {"updated": False, "error": "no lib_symbols section"}
 
@@ -999,13 +1044,14 @@ def list_symbols(file_path: str) -> list[dict]:
     ]
 
 
+@edits(SCHEMATIC)
 def rename_label(file_path: str, old_name: str, new_name: str) -> dict:
     """Rename labels matching old_name to new_name, preserving UUIDs.
 
     Affects both (label ...) and (global_label ...) nodes.
     Returns {renamed: int} with the count.
     """
-    root = parse_file(file_path)
+    root = _load(file_path)
     count = 0
 
     for tag in ("label", "global_label"):
@@ -1019,9 +1065,10 @@ def rename_label(file_path: str, old_name: str, new_name: str) -> dict:
     return {"renamed": count}
 
 
+@edits(SCHEMATIC)
 def delete_lib_symbol(file_path: str, lib_id: str) -> dict:
     """Delete a lib_symbol definition if no instances reference it."""
-    root = parse_file(file_path)
+    root = _load(file_path)
 
     for sym in root.find_all("symbol"):
         if _symbol_lib_id(sym) == lib_id:
@@ -1036,12 +1083,13 @@ def delete_lib_symbol(file_path: str, lib_id: str) -> dict:
     return {"deleted": True, "lib_id": lib_id}
 
 
+@edits(SCHEMATIC)
 def cleanup_lib_symbols(file_path: str) -> list[str]:
     """Remove all orphaned lib_symbol definitions with no matching instances.
 
     Returns list of lib_ids that were removed.
     """
-    root = parse_file(file_path)
+    root = _load(file_path)
 
     used_lib_ids = {_symbol_lib_id(sym) for sym in root.find_all("symbol")}
 
@@ -1078,7 +1126,7 @@ def get_pin_positions(
 
     Returns list of {pin_number, pin_name, unit, x, y} in schematic coordinates.
     """
-    root = parse_file(file_path)
+    root = _load(file_path)
 
     result: list[dict] = []
     for sym in _find_symbol_instances(root, reference):
@@ -1107,6 +1155,7 @@ def get_pin_positions(
     return result
 
 
+@edits(SCHEMATIC)
 def modify_lib_symbol_pin(
     file_path: str, lib_id: str, pin_number: str, pin_type: str
 ) -> bool:
@@ -1123,7 +1172,7 @@ def modify_lib_symbol_pin(
             f"Invalid pin type {pin_type!r}; valid types: {', '.join(sorted(PIN_TYPES))}."
         )
 
-    root = parse_file(file_path)
+    root = _load(file_path)
     lib_sym = _find_lib_symbol(root, lib_id)
     if lib_sym is None:
         return False
@@ -1146,6 +1195,7 @@ def modify_lib_symbol_pin(
 _REF_RE = re.compile(r"^(#?[A-Za-z_]+?)(\d+)$")
 
 
+@edits(SCHEMATIC)
 def annotate(file_path: str) -> dict:
     """Assign reference designators to unannotated symbols (those with '?' in reference).
 
@@ -1156,7 +1206,7 @@ def annotate(file_path: str) -> dict:
 
     Returns dict with {prefix: [assigned_refs]} for all changes made.
     """
-    root = parse_file(file_path)
+    root = _load(file_path)
 
     used_refs: dict[str, set[int]] = {}  # prefix -> set of used numbers
     unannotated: list[tuple[SexpList, SexpList, str]] = []  # (symbol, ref_prop, prefix)
@@ -1215,6 +1265,7 @@ def annotate(file_path: str) -> dict:
 # ── Batch operations ────────────────────────────────────────────────────────
 
 
+@edits(SCHEMATIC)
 def add_power_symbols_batch(
     file_path: str,
     symbols: list[dict],
@@ -1226,21 +1277,22 @@ def add_power_symbols_batch(
     and optionally rotation (float, default 0).
     Returns list of UUIDs.
     """
-    root = _load_or_create(file_path)
+    root = _load(file_path)
     project = _get_project_name(file_path)
 
     uuids = [
         _add_power_symbol_to_root(
-            root, project, sym["name"], _snap(sym["x"], snap), _snap(sym["y"], snap),
-            sym.get("rotation", 0),
+            root, project, validate.field(sym, "name", f"symbols[{i}]"),
+            *_item_position(sym, f"symbols[{i}]", snap), sym.get("rotation", 0),
         )
-        for sym in symbols
+        for i, sym in enumerate(symbols)
     ]
 
     write_file(file_path, root)
     return uuids
 
 
+@edits(SCHEMATIC)
 def add_labels_batch(
     file_path: str,
     labels: list[dict],
@@ -1251,12 +1303,13 @@ def add_labels_batch(
     Each label dict should have: name, x, y, and optionally rotation.
     Returns list of UUIDs.
     """
-    root = _load_or_create(file_path)
+    root = _load(file_path)
 
     uuids: list[str] = []
-    for lbl in labels:
+    for i, lbl in enumerate(labels):
         node = _label_node(
-            lbl["name"], _snap(lbl["x"], snap), _snap(lbl["y"], snap), lbl.get("rotation", 0)
+            validate.field(lbl, "name", f"labels[{i}]"),
+            *_item_position(lbl, f"labels[{i}]", snap), lbl.get("rotation", 0),
         )
         _insert_item(root, node)
         uuids.append(str(node.find("uuid").children[1]))
@@ -1265,12 +1318,13 @@ def add_labels_batch(
     return uuids
 
 
+@edits(SCHEMATIC)
 def delete_many(file_path: str, target_uuids: list[str]) -> list[bool]:
     """Delete multiple schematic elements by UUID in a single file read/write cycle.
 
     Returns a list of booleans indicating whether each UUID was found and deleted.
     """
-    root = parse_file(file_path)
+    root = _load(file_path)
     target_set = set(target_uuids)
     found: dict[str, bool] = {u: False for u in target_uuids}
 

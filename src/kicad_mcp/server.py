@@ -11,9 +11,8 @@ import signal
 import sys
 from dataclasses import asdict
 
-from mcp.server.fastmcp import FastMCP
-
 from . import cli, jlcpcb, library, pcb, project, schematic
+from .threaded_mcp import ThreadedFastMCP
 
 
 def _configure_logging() -> logging.Logger:
@@ -46,9 +45,15 @@ def _configure_logging() -> logging.Logger:
 
 logger = _configure_logging()
 
-mcp = FastMCP(
+mcp = ThreadedFastMCP(
     "kicad",
-    instructions="KiCad 8 schematic and PCB design tools",
+    instructions=(
+        "KiCad 8 schematic and PCB design tools. Edits to one file run one at a time, "
+        "also across servers; a call fails without changing anything if the file stays "
+        "busy for 30 s. A \"warning\" in an edit's result means the file is open in "
+        "KiCad: tell the user to reload it there (File > Revert) before saving, or "
+        "KiCad will overwrite the edit."
+    ),
 )
 
 
@@ -89,7 +94,7 @@ def schematic_place_symbol(
         footprint: Footprint library ID (e.g., "Resistor_SMD:R_0603_1608Metric").
         x: X position in mm (snapped to the 1.27 mm grid).
         y: Y position in mm (snapped to the 1.27 mm grid).
-        rotation: Rotation in degrees, counterclockwise (default 0).
+        rotation: Counterclockwise rotation, a multiple of 90 degrees (default 0).
         unit: Unit to place for multi-unit parts (e.g. 2 for the second op-amp
               of an LM358). Place each unit with the same reference.
 
@@ -119,8 +124,7 @@ def schematic_add_wire(
 
     Returns the UUID of the last wire segment.
     """
-    pts = [(p[0], p[1]) for p in points]
-    uuid = schematic.add_wire(file_path, pts, snap)
+    uuid = schematic.add_wire(file_path, points, snap)
     return {"uuid": uuid}
 
 
@@ -135,7 +139,7 @@ def schematic_add_label(
         name: Net name (e.g., "3V3", "SDA").
         x: X position in mm.
         y: Y position in mm.
-        rotation: Rotation in degrees (default 0).
+        rotation: Rotation, a multiple of 90 degrees (default 0).
         snap: Snap coordinates to the 1.27 mm grid (default true). Pass false
               when targeting off-grid pins reported by schematic_get_pin_positions.
 
@@ -156,7 +160,7 @@ def schematic_add_power_symbol(
         name: Symbol name in KiCad's power library (e.g., "GND", "+3V3", "+5V").
         x: X position in mm.
         y: Y position in mm.
-        rotation: Rotation in degrees (default 0).
+        rotation: Rotation, a multiple of 90 degrees (default 0).
         snap: Snap coordinates to the 1.27 mm grid (default true). Pass false
               when targeting off-grid pins reported by schematic_get_pin_positions.
 
@@ -183,7 +187,7 @@ def schematic_add_global_label(
         name: Global label name.
         x: X position in mm.
         y: Y position in mm.
-        rotation: Rotation in degrees (default 0).
+        rotation: Rotation, a multiple of 90 degrees (default 0).
         snap: Snap coordinates to the 1.27 mm grid (default true). Pass false
               when targeting off-grid pins reported by schematic_get_pin_positions.
         shape: input, output, bidirectional, tri_state or passive (default input).
@@ -215,7 +219,7 @@ def schematic_add_labels(file_path: str, labels: list[dict], snap: bool = True) 
     Args:
         file_path: Path to the .kicad_sch file.
         labels: List of label dicts, each with keys: name (str), x (float), y (float),
-                and optionally rotation (float, default 0).
+                and optionally rotation (a multiple of 90 degrees, default 0).
         snap: Snap coordinates to the 1.27 mm grid (default true). Pass false
               when targeting off-grid pins reported by schematic_get_pin_positions.
 
@@ -250,7 +254,8 @@ def schematic_add_power_symbols(
     Args:
         file_path: Path to the .kicad_sch file.
         symbols: List of dicts, each with keys: name (str, e.g. "GND", "+3V3"),
-                 x (float), y (float), and optionally rotation (float, default 0).
+                 x (float), y (float), and optionally rotation (a multiple of
+                 90 degrees, default 0).
         snap: Snap coordinates to the 1.27 mm grid (default true). Pass false
               when targeting off-grid pins reported by schematic_get_pin_positions.
 
@@ -380,7 +385,8 @@ def schematic_move_symbol(
         reference: Reference designator (e.g., "U1", "R1").
         x: New X position in mm (snapped to 1.27mm grid).
         y: New Y position in mm (snapped to 1.27mm grid).
-        rotation: New rotation in degrees (optional, keeps current if not specified).
+        rotation: New rotation, a multiple of 90 degrees (optional, keeps the
+            current one if not specified).
         unit: Which unit to move, required when a multi-unit part has several
               placed units.
 
@@ -406,7 +412,7 @@ def schematic_add_lib_symbol(
     use schematic_place_symbol to place instances referencing the same lib_id.
 
     Args:
-        file_path: Path to the .kicad_sch file.
+        file_path: Path to the .kicad_sch file (created if it doesn't exist).
         lib_id: Library ID (e.g., "RF:CC1101").
         pins: List of pin dicts, each with:
               - number (str): Pin number
@@ -641,14 +647,14 @@ def pcb_add_trace(
     Args:
         file_path: Path to the .kicad_pcb file.
         net_name: Net name for the trace.
-        layer: Copper layer (e.g., "F.Cu", "B.Cu").
-        width: Trace width in mm.
-        points: List of [x, y] coordinate pairs in mm.
+        layer: Copper layer enabled on this board, by its standard name (e.g.,
+            "F.Cu", "In1.Cu") even if the board renames it.
+        width: Trace width in mm, greater than 0.
+        points: List of at least 2 [x, y] coordinate pairs in mm.
 
     Returns the UUID of the last trace segment.
     """
-    pts = [(p[0], p[1]) for p in points]
-    uuid = pcb.add_trace(file_path, net_name, layer, width, pts)
+    uuid = pcb.add_trace(file_path, net_name, layer, width, points)
     return {"uuid": uuid}
 
 
@@ -669,7 +675,7 @@ def pcb_add_via(
         x: X position in mm.
         y: Y position in mm.
         size: Via pad size in mm (default 0.8).
-        drill: Via drill size in mm (default 0.4).
+        drill: Via drill size in mm (default 0.4). Must be smaller than size.
 
     Returns the UUID of the via.
     """
@@ -693,18 +699,20 @@ def pcb_add_zone(
     Args:
         file_path: Path to the .kicad_pcb file.
         net_name: Net name for the zone (e.g., "GND").
-        layer: Copper layer (e.g., "B.Cu").
-        outline_points: List of [x, y] coordinate pairs defining the zone boundary.
+        layer: Copper layer enabled on this board, by its standard name (e.g.,
+            "B.Cu", "In1.Cu") even if the board renames it.
+        outline_points: List of at least 3 [x, y] pairs in mm defining the zone
+            boundary. It is closed automatically.
         fill_type: "solid" (default) or "hatch".
-        priority: Higher fills first where zones overlap (default 0).
+        priority: Whole number >= 0; higher fills first where zones overlap
+            (default 0).
         pad_connection: "thermal" (default), "solid" for high-current pads,
             or "none".
         clearance: Zone clearance in mm (default 0.5).
 
     Returns the UUID of the zone.
     """
-    pts = [(p[0], p[1]) for p in outline_points]
-    uuid = pcb.add_zone(file_path, net_name, layer, pts, fill_type,
+    uuid = pcb.add_zone(file_path, net_name, layer, outline_points, fill_type,
                         priority, pad_connection, clearance)
     return {"uuid": uuid}
 
@@ -714,13 +722,13 @@ def pcb_set_board_outline(file_path: str, outline_points: list[list[float]]) -> 
     """Set the board outline on the Edge.Cuts layer.
 
     Args:
-        file_path: Path to the .kicad_pcb file.
-        outline_points: List of [x, y] coordinate pairs defining the board boundary.
+        file_path: Path to the .kicad_pcb file (created if it doesn't exist).
+        outline_points: List of at least 3 [x, y] pairs in mm defining the board
+            boundary. It is closed automatically.
 
     Returns whether the outline was set successfully.
     """
-    pts = [(p[0], p[1]) for p in outline_points]
-    ok = pcb.set_board_outline(file_path, pts)
+    ok = pcb.set_board_outline(file_path, outline_points)
     return {"success": ok}
 
 
@@ -756,7 +764,8 @@ def pcb_add_mounting_hole(
         x: X position in mm.
         y: Y position in mm.
         drill_size: Drill diameter in mm (default 3.2).
-        pad_size: Pad diameter in mm (default: the library footprint's, or 2x drill).
+        pad_size: Pad diameter in mm, larger than the drill (default: the library
+            footprint's, or 2x drill).
 
     Returns the UUID of the mounting hole.
     """
@@ -785,17 +794,17 @@ def pcb_place_footprint_array(
     """Place an array of identical footprints in a grid or circular pattern.
 
     Args:
-        file_path: Path to .kicad_pcb file.
+        file_path: Path to the .kicad_pcb file (created if it doesn't exist).
         footprint_lib: Footprint library ID (e.g., "Resistor_SMD:R_0603_1608Metric").
         reference_prefix: Reference prefix (e.g., "R" produces R1, R2, ...).
         value: Component value for all instances.
-        count: Number of footprints to place.
+        count: Number of footprints to place (at least 1).
         pattern: "grid" or "circular" (default "grid").
         start_x: Origin X for grid, or center X for circular.
         start_y: Origin Y for grid, or center Y for circular.
         spacing_x: Grid X spacing in mm (grid only).
         spacing_y: Grid Y spacing in mm (grid only).
-        columns: Grid columns before wrapping (default: single row).
+        columns: Grid columns before wrapping, at least 1 (default: single row).
         radius: Circle radius in mm (circular only).
         rotation: Base rotation in degrees.
         layer: Placement layer (default "F.Cu").
@@ -869,7 +878,8 @@ def project_set_design_rules(file_path: str, rules: dict[str, float]) -> dict:
 
     Args:
         file_path: Path to the .kicad_pro, .kicad_pcb or .kicad_sch file.
-        rules: Mapping of rule key to value.
+        rules: Mapping of rule key to value. min_resolved_spokes is a count, the
+            rest are mm. Values KiCad would ignore as out of range are an error.
 
     Returns the full set of stored constraints.
     """
@@ -985,6 +995,9 @@ def pcb_autoroute(
     ignore_net_classes: list[str] | None = None,
 ) -> dict:
     """Route a PCB automatically.
+
+    The board stays locked while routing, so other edits to it have to wait or
+    fail; other files and read-only tools are not affected.
 
     Strategies:
     - "freerouting" (default): Freerouting (requires pcbnew Python module + Java).
@@ -1247,7 +1260,7 @@ def sync_schematic_to_pcb(schematic_path: str, pcb_path: str) -> dict:
 
     Args:
         schematic_path: Path to the .kicad_sch file.
-        pcb_path: Path to the .kicad_pcb file.
+        pcb_path: Path to the .kicad_pcb file (created if it doesn't exist).
 
     Returns a summary: added_nets (only newly declared ones), added_footprints,
     skipped_footprints (with reasons), updated_pads, netlist_source.

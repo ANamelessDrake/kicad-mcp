@@ -8,11 +8,11 @@ a file saved by KiCad comes back byte-for-byte identical when untouched.
 
 from __future__ import annotations
 
-import os
 import re
-import tempfile
 from dataclasses import dataclass, field
 from typing import Union
+
+from . import guard
 
 
 # A parsed S-expression node is either a SexpList (parenthesized group)
@@ -368,30 +368,18 @@ def parse_file(file_path: str) -> SexpList:
         return parse(f.read())
 
 
-def write_file(file_path: str, root: SexpList) -> None:
-    """Write an S-expression tree to a KiCad file.
+def load_design(file_path: str, kind: guard.FileKind) -> SexpList:
+    """Parse a schematic or board, checking the path and the content's type."""
+    guard.check_path(file_path, kind)
+    root = parse_file(file_path)
+    guard.check_content(file_path, root.tag)
+    return root
 
-    Writes to a temporary file in the same directory and atomically renames
-    it over the target, so an interrupted write never leaves a truncated
-    board or schematic behind.
+
+def write_file(file_path: str, root: SexpList) -> None:
+    """Write an S-expression tree to a KiCad file, atomically.
+
+    Refuses to write a schematic into a board's path or the reverse.
     """
-    text = format_sexp(root) + "\n"
-    target = os.path.abspath(file_path)
-    directory = os.path.dirname(target)
-    fd, tmp_path = tempfile.mkstemp(prefix=".kicad_mcp_", suffix=".tmp", dir=directory)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
-            f.write(text)
-        if os.path.exists(target):
-            os.chmod(tmp_path, os.stat(target).st_mode & 0o7777)
-        else:
-            umask = os.umask(0)
-            os.umask(umask)
-            os.chmod(tmp_path, 0o666 & ~umask)
-        os.replace(tmp_path, target)
-    except BaseException:
-        try:
-            os.unlink(tmp_path)
-        except FileNotFoundError:
-            pass
-        raise
+    guard.check_content(file_path, root.tag)
+    guard.atomic_write_text(file_path, format_sexp(root) + "\n")

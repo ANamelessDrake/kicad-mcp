@@ -12,11 +12,13 @@ import re
 import uuid
 from pathlib import Path
 
-from . import library
+from . import guard, library, validate
+from .guard import BOARD, edits
 from .sexp_parser import (
     QuotedString,
     SexpList,
     escape_sexp_string as esc,
+    load_design,
     parse,
     parse_file,
     write_file,
@@ -63,9 +65,13 @@ def _make_empty_pcb() -> SexpList:
     )
 
 
+def _load(file_path: str) -> SexpList:
+    return load_design(file_path, BOARD)
+
+
 def _load_or_create(file_path: str) -> SexpList:
     if Path(file_path).exists():
-        return parse_file(file_path)
+        return _load(file_path)
     return _make_empty_pcb()
 
 
@@ -139,7 +145,7 @@ def _fp_uuid(fp: SexpList) -> str:
 
 def read_pcb(file_path: str) -> PCBData:
     """Read and parse a .kicad_pcb file into structured data."""
-    root = parse_file(file_path)
+    root = _load(file_path)
     data = PCBData()
 
     # Parse nets
@@ -376,6 +382,30 @@ def _ensure_net_tracked(root: SexpList, net_name: str) -> tuple[int, bool]:
     return new_num, True
 
 
+def _check_copper_layer(root: SexpList, layer: str) -> None:
+    """Raise unless layer is a copper layer enabled on this board.
+
+    A renamed layer is listed as (0 "F.Cu" signal "top_copper"); items refer
+    to it by the first, canonical name, and KiCad can't load a board that
+    uses any other.
+    """
+    layers = root.find("layers")
+    copper = {
+        str(entry.children[1]): str(entry.children[3]) if len(entry.children) >= 4 else ""
+        for entry in (layers.children if layers else [])
+        if isinstance(entry, SexpList) and len(entry.children) >= 2
+        and str(entry.children[1]).endswith(".Cu")
+    }
+    if layer in copper:
+        return
+    canonical = next((name for name, user_name in copper.items() if user_name == layer), None)
+    hint = f" {layer!r} is this board's own name for {canonical}." if canonical else ""
+    raise ValueError(
+        f"{layer!r} is not an enabled copper layer of this board.{hint} "
+        f"Valid layers: {', '.join(copper) or 'none'}. Use pcb_set_copper_layers to add more."
+    )
+
+
 # ── Footprint geometry: rotate and flip ─────────────────────────────────────
 
 
@@ -528,6 +558,7 @@ def _flip_footprint_node(fp: SexpList) -> None:
     _flip_layers_recursive(fp)
 
 
+@edits(BOARD)
 def flip_footprint(file_path: str, reference: str, to_layer: str = "B.Cu") -> bool:
     """Flip a footprint to the specified side. Returns True if found.
 
@@ -537,7 +568,7 @@ def flip_footprint(file_path: str, reference: str, to_layer: str = "B.Cu") -> bo
     """
     if to_layer not in ("F.Cu", "B.Cu"):
         raise ValueError("to_layer must be 'F.Cu' or 'B.Cu'.")
-    root = parse_file(file_path)
+    root = _load(file_path)
 
     fp = _find_footprint(root, reference)
     if fp is None:
@@ -610,6 +641,8 @@ def _place_footprint_in_root(
     """
     if layer not in ("F.Cu", "B.Cu"):
         raise ValueError("layer must be 'F.Cu' or 'B.Cu'.")
+    x, y = validate.coordinate(x, "x"), validate.coordinate(y, "y")
+    validate.number(rotation, "rotation")
     if _find_footprint(root, reference) is not None:
         raise ValueError(f"A footprint with reference {reference!r} already exists.")
 
@@ -669,6 +702,7 @@ def _place_footprint_in_root(
     return fp_uuid
 
 
+@edits(BOARD, create=True)
 def place_footprint(
     file_path: str,
     footprint_lib: str,
@@ -693,6 +727,7 @@ def place_footprint(
     return fp_uuid
 
 
+@edits(BOARD)
 def move_footprint(
     file_path: str, reference: str, x: float, y: float, rotation: float | None = None
 ) -> bool:
@@ -700,7 +735,10 @@ def move_footprint(
 
     Keeps the current rotation unless a new one is given.
     """
-    root = parse_file(file_path)
+    x, y = validate.coordinate(x, "x"), validate.coordinate(y, "y")
+    if rotation is not None:
+        validate.number(rotation, "rotation")
+    root = _load(file_path)
 
     fp = _find_footprint(root, reference)
     if fp is None:
@@ -716,6 +754,7 @@ def move_footprint(
     return True
 
 
+@edits(BOARD)
 def add_trace(
     file_path: str,
     net_name: str,
@@ -724,9 +763,12 @@ def add_trace(
     points: list[tuple[float, float]],
 ) -> str:
     """Add copper trace segments. Returns UUID of the last segment."""
-    if len(points) < 2:
-        raise ValueError("A trace requires at least 2 points.")
-    root = _load_or_create(file_path)
+    points = validate.points(points, 2, "A trace")
+    if len(set(points)) < 2:
+        raise ValueError("All trace segments were zero-length.")
+    validate.size(width, "width")
+    root = _load(file_path)
+    _check_copper_layer(root, layer)
     last_uuid = _add_trace_to_root(root, net_name, layer, width, points)
     write_file(file_path, root)
     return last_uuid
@@ -752,6 +794,7 @@ def _add_trace_to_root(
     return last_uuid
 
 
+@edits(BOARD)
 def add_via(
     file_path: str,
     net_name: str,
@@ -761,7 +804,9 @@ def add_via(
     drill: float = 0.4,
 ) -> str:
     """Add a via at position. Returns the UUID."""
-    root = _load_or_create(file_path)
+    x, y = validate.coordinate(x, "x"), validate.coordinate(y, "y")
+    validate.drilled(size, drill, "size")
+    root = _load(file_path)
     via_uuid = _add_via_to_root(root, net_name, x, y, size, drill)
     write_file(file_path, root)
     return via_uuid
@@ -785,6 +830,7 @@ ZONE_FILL_TYPES = ("solid", "hatch")
 ZONE_PAD_CONNECTIONS = {"thermal": "", "solid": "yes ", "none": "no "}
 
 
+@edits(BOARD)
 def add_zone(
     file_path: str,
     net_name: str,
@@ -808,12 +854,12 @@ def add_zone(
         raise ValueError(
             f"pad_connection must be one of {tuple(ZONE_PAD_CONNECTIONS)}, not {pad_connection!r}."
         )
-    if priority < 0 or clearance < 0:
-        raise ValueError("priority and clearance must not be negative.")
-    if len(outline_points) < 3:
-        raise ValueError("A zone outline needs at least 3 points.")
+    priority = validate.count(priority, "priority", minimum=0)
+    clearance = validate.size(clearance, "clearance", allow_zero=True)
+    outline_points = validate.points(outline_points, 3, "A zone outline")
 
-    root = _load_or_create(file_path)
+    root = _load(file_path)
+    _check_copper_layer(root, layer)
 
     net_num = _ensure_net(root, net_name)
     zone_uuid = _new_uuid()
@@ -838,10 +884,10 @@ def add_zone(
     return zone_uuid
 
 
+@edits(BOARD, create=True)
 def set_board_outline(file_path: str, outline_points: list[tuple[float, float]]) -> bool:
     """Set the board outline on Edge.Cuts layer. Returns True on success."""
-    if len(outline_points) < 3:
-        raise ValueError("A board outline needs at least 3 points.")
+    outline_points = validate.points(outline_points, 3, "A board outline")
     root = _load_or_create(file_path)
 
     # Remove existing Edge.Cuts geometry
@@ -865,13 +911,14 @@ def set_board_outline(file_path: str, outline_points: list[tuple[float, float]])
     return True
 
 
+@edits(BOARD)
 def assign_net_to_pad(file_path: str, footprint_ref: str, pad_number: str, net_name: str) -> bool:
     """Assign a net to a pad on a footprint. Returns True if found.
 
     Every pad with the given number is updated (footprints repeat numbers
     for split thermal pads and the like).
     """
-    root = parse_file(file_path)
+    root = _load(file_path)
 
     fp = _find_footprint(root, footprint_ref)
     if fp is None:
@@ -933,6 +980,7 @@ def _library_mounting_hole(drill_size: float, pad_size: float | None) -> SexpLis
     return None
 
 
+@edits(BOARD)
 def add_mounting_hole(
     file_path: str, x: float, y: float, drill_size: float = 3.2, pad_size: float | None = None
 ) -> str:
@@ -942,7 +990,10 @@ def add_mounting_hole(
     (e.g. MountingHole_3.2mm_M3_Pad for a 3.2 mm drill); otherwise builds
     one with the requested pad size (default: twice the drill).
     """
-    root = _load_or_create(file_path)
+    validate.size(drill_size, "drill_size")
+    if pad_size is not None:
+        validate.drilled(pad_size, drill_size, "pad_size", "drill_size")
+    root = _load(file_path)
     ref = _next_reference(root, "H")
 
     fp_node = _library_mounting_hole(drill_size, pad_size)
@@ -972,6 +1023,7 @@ def add_mounting_hole(
     return fp_uuid
 
 
+@edits(BOARD, create=True)
 def place_footprint_array(
     file_path: str,
     footprint_lib: str,
@@ -997,17 +1049,22 @@ def place_footprint_array(
     if pattern not in ("grid", "circular"):
         raise ValueError(f"Unknown pattern: {pattern!r}. Use 'grid' or 'circular'.")
 
-    if count < 1:
-        raise ValueError("count must be >= 1")
+    count = validate.count(count, "count")
+    start_index = validate.count(start_index, "start_index", minimum=0)
+    if pattern == "grid":
+        columns = count if columns is None else validate.count(columns, "columns")
+        validate.coordinate(spacing_x, "spacing_x")
+        validate.coordinate(spacing_y, "spacing_y")
+    else:
+        validate.size(radius, "radius")
 
     root = _load_or_create(file_path)
     uuids: list[str] = []
 
     for i in range(count):
         if pattern == "grid":
-            cols = columns if columns else count  # default: single row
-            x = start_x + (i % cols) * spacing_x
-            y = start_y + (i // cols) * spacing_y
+            x = start_x + (i % columns) * spacing_x
+            y = start_y + (i // columns) * spacing_y
             fp_rotation = rotation
         else:
             angle_rad = 2 * math.pi * i / count
@@ -1027,6 +1084,7 @@ def place_footprint_array(
 # ── Autorouting ─────────────────────────────────────────────────────────────
 
 
+@edits(BOARD, via_pcbnew=True)
 def autoroute(
     file_path: str,
     freerouting_jar: str | None = None,
@@ -1046,8 +1104,8 @@ def autoroute(
 
     Returns dict with status and details.
     """
-    if not Path(file_path).exists():
-        raise FileNotFoundError(f"PCB file not found: {file_path}")
+    validate.count(max_passes, "max_passes")
+    validate.count(timeout, "timeout")
 
     if strategy in ("freerouting", "auto"):
         try:
@@ -1170,7 +1228,7 @@ def _autoroute_simple(file_path: str) -> dict:
 
     It does not avoid other tracks, pads or keepouts: expect DRC errors.
     """
-    root = parse_file(file_path)
+    root = _load(file_path)
     net_pads = _collect_routable_pads(root)
 
     existing_segments: set[tuple] = set()
@@ -1272,9 +1330,10 @@ def _autoroute_simple(file_path: str) -> dict:
 # ── Zones, deletion ─────────────────────────────────────────────────────────
 
 
+@edits(BOARD)
 def set_zone_net(file_path: str, zone_uuid: str, net_name: str) -> bool:
     """Assign a net to an existing copper zone by UUID. Returns True if found."""
-    root = parse_file(file_path)
+    root = _load(file_path)
 
     for zone in root.find_all("zone"):
         uuid_node = zone.find("uuid")
@@ -1295,9 +1354,10 @@ def set_zone_net(file_path: str, zone_uuid: str, net_name: str) -> bool:
     return False
 
 
+@edits(BOARD)
 def delete_by_uuid(file_path: str, target_uuid: str) -> bool:
     """Delete any PCB element by UUID. Returns True if found and deleted."""
-    root = parse_file(file_path)
+    root = _load(file_path)
 
     def _search_and_remove(parent: SexpList) -> bool:
         for child in list(parent.children):
@@ -1317,6 +1377,7 @@ def delete_by_uuid(file_path: str, target_uuid: str) -> bool:
     return found
 
 
+@edits(BOARD)
 def delete_footprint(
     file_path: str, reference: str | None = None, target_uuid: str | None = None
 ) -> dict:
@@ -1324,7 +1385,7 @@ def delete_footprint(
     if not reference and not target_uuid:
         raise ValueError("Provide at least one of reference or uuid.")
 
-    root = parse_file(file_path)
+    root = _load(file_path)
 
     for fp in root.find_all("footprint"):
         fp_ref = _get_fp_reference(fp)
@@ -1336,6 +1397,7 @@ def delete_footprint(
     return {"deleted": False}
 
 
+@edits(BOARD)
 def delete_footprints_batch(
     file_path: str,
     references: list[str] | None = None,
@@ -1352,7 +1414,7 @@ def delete_footprints_batch(
     if not references and not uuids:
         return []
 
-    root = parse_file(file_path)
+    root = _load(file_path)
     by_ref: dict[str, SexpList] = {}
     by_uuid: dict[str, SexpList] = {}
     for fp in root.find_all("footprint"):
@@ -1386,6 +1448,7 @@ def delete_footprints_batch(
     return results
 
 
+@edits(BOARD)
 def delete_elements_batch(
     file_path: str, uuids: list[str], element_type: str | None = None
 ) -> list[bool]:
@@ -1397,7 +1460,7 @@ def delete_elements_batch(
     if not uuids:
         return []
 
-    root = parse_file(file_path)
+    root = _load(file_path)
     target_set = set(uuids)
     found: dict[str, bool] = {u: False for u in uuids}
 
@@ -1428,8 +1491,15 @@ def sync_from_schematic(schematic_path: str, pcb_path: str) -> dict:
     Exports a netlist with kicad-cli. If that fails, falls back to reading
     the schematic directly, which can add footprints but can't compute pad
     nets; the result says so in "netlist_source" and "warnings".
-    Reads and writes the board once.
+    Reads and writes the board once, with both files locked throughout.
     """
+    guard.check_path(schematic_path, guard.SCHEMATIC)
+    guard.check_path(pcb_path, BOARD, create=True)
+    with guard.file_lock(schematic_path, pcb_path, operation="sync_from_schematic"):
+        return _sync_from_schematic(schematic_path, pcb_path)
+
+
+def _sync_from_schematic(schematic_path: str, pcb_path: str) -> dict:
     import tempfile
     import xml.etree.ElementTree as ET
 
