@@ -24,6 +24,7 @@ class Pin:
     ref: str
     pin: str
     function: str  # pin name in the symbol, "" if it has none
+    type: str = ""  # electrical type, with "+no_connect" if the pin has that flag
 
 
 @dataclass
@@ -53,7 +54,8 @@ def parse_xml(path: str) -> Netlist:
         ))
     for net in root.iterfind("nets/net"):
         result.nets[net.get("name", "")] = [
-            Pin(node.get("ref", ""), node.get("pin", ""), node.get("pinfunction", ""))
+            Pin(node.get("ref", ""), node.get("pin", ""), node.get("pinfunction", ""),
+                node.get("pintype", ""))
             for node in net.iterfind("node")
         ]
     return result

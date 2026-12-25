@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import os
 import re
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -139,7 +139,15 @@ def _load_design(root_file: str, project: str, trees: dict[str, SexpList]) -> De
     return design
 
 
-def find_designs(file_path: str | Path, tree: SexpList | None = None) -> list[Design]:
+def load_design_tree(root_file: str | Path) -> Design:
+    """A schematic and the sheets below it, as if it were a root of its own."""
+    return _load_design(str(root_file), Path(root_file).stem, {})
+
+
+def find_designs(
+    file_path: str | Path, tree: SexpList | None = None,
+    others: Mapping[str, SexpList] | None = None,
+) -> list[Design]:
     """The designs that use a schematic file; the file's own project comes first.
 
     Looks for a .kicad_pro in the file's folder and the two above whose root
@@ -150,9 +158,13 @@ def find_designs(file_path: str | Path, tree: SexpList | None = None) -> list[De
     Args:
         tree: The file's content if already parsed, so that references read
             through the design are those of the tree being edited.
+        others: Further files already parsed, by real path; these need not
+            exist on disk yet.
     """
     target = real(file_path)
-    trees = {target: tree} if tree is not None else {}
+    trees = dict(others or {})
+    if tree is not None:
+        trees[target] = tree
 
     def users(roots: Iterable[Path]) -> list[Design]:
         found = [_load_design(str(r), r.stem, trees) for r in roots]
