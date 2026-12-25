@@ -1522,16 +1522,31 @@ def search_jlcpcb_parts(
     """Search JLCPCB parts catalog. No authentication needed.
 
     Args:
-        query: Search term (e.g., "STM32F103", "0603 resistor 10K").
-        category: Optional category filter (e.g., "Resistors").
+        query: Search words, all of which must match (e.g., "STM32F103",
+            "0603 10k 1%"). Very short or generic words are rejected.
+        category: Optional part type ("resistors", "capacitors", "inductors",
+            "diodes", "LEDs", "MOSFETs", "BJTs", "transistors",
+            "microcontrollers", "connectors", "crystals", "fuses", "relays",
+            "LDOs"), a category from list_jlcpcb_categories, or an exact JLCPCB
+            subcategory name (e.g., "Buzzers"). An unknown category is an error.
         in_stock: Only show in-stock parts (default True).
-        limit: Max results (default 30).
+        limit: Max results (default 30). The service gives at most 100.
 
-    Returns {parts: [...], count} with LCSC number, manufacturer, package, stock, price.
+    Returns {parts: [...], count, truncated}, most stocked first. Each part has
+    lcsc (number without the "C"), mfr (manufacturer part number), package,
+    description, stock, category, subcategory, is_basic and is_preferred (no
+    extra assembly fee for basic parts), and price: [{min_qty, max_qty, price}]
+    in USD each. truncated means more parts may exist: narrow the query.
+
+    Fails with a clear message when the service is unreachable or changed.
     """
     logger.info("search_jlcpcb_parts: %s", query)
-    parts = jlcpcb.search_parts(query, category, in_stock, limit)
-    return {"parts": [asdict(p) for p in parts], "count": len(parts)}
+    result = jlcpcb.search(query, category, in_stock, limit)
+    return {
+        "parts": [asdict(p) for p in result.parts],
+        "count": len(result.parts),
+        "truncated": result.truncated,
+    }
 
 
 @mcp.tool()
@@ -1541,7 +1556,9 @@ def get_jlcpcb_part(lcsc_number: str) -> dict:
     Args:
         lcsc_number: LCSC part number (e.g., "C21190" or "21190").
 
-    Returns {part: {...}} or {part: null} if not found.
+    Returns {part: {...}} with the fields of search_jlcpcb_parts, or
+    {part: null} if not found. Fails if the number is malformed or the
+    service is unreachable.
     """
     part = jlcpcb.get_part(lcsc_number)
     return {"part": asdict(part) if part else None}
@@ -1549,7 +1566,11 @@ def get_jlcpcb_part(lcsc_number: str) -> dict:
 
 @mcp.tool()
 def list_jlcpcb_categories() -> dict:
-    """List available JLCPCB part categories for filtering searches."""
+    """List JLCPCB's part categories, usable as category in search_jlcpcb_parts.
+
+    Returns {categories: [{category, subcategory}]}. The service names only one
+    example subcategory per category; others exist.
+    """
     cats = jlcpcb.list_categories()
     return {"categories": cats}
 
