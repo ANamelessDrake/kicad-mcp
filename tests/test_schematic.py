@@ -231,10 +231,9 @@ class TestPlacement:
         with pytest.raises(ValueError, match="not found"):
             place_symbol(path, "Device:NoSuchPart", "R1", "1k", "", 0, 0)
 
-    def test_power_name_suggestion(self, tmp_dir):
-        path = os.path.join(tmp_dir, "x.kicad_sch")
+    def test_power_name_suggestion(self, sample_sch):
         with pytest.raises(ValueError, match=r"power:\+3V3"):
-            add_power_symbol(path, "3V3", 0, 0)
+            add_power_symbol(sample_sch, "3V3", 0, 0)
 
     def test_pins_come_from_library(self, tmp_dir):
         path = os.path.join(tmp_dir, "x.kicad_sch")
@@ -261,8 +260,8 @@ class TestPlacement:
         assert root.find("symbol_instances") is None
         assert root.children[-1].tag == "sheet_instances"
 
-    def test_snap_can_be_disabled(self, tmp_dir):
-        path = os.path.join(tmp_dir, "x.kicad_sch")
+    def test_snap_can_be_disabled(self, sample_sch):
+        path = sample_sch
         add_label(path, "A", 10.16, 3.3, snap=False)
         add_label(path, "B", 10.16, 3.3)
         pos = {l.name: (l.position.x, l.position.y) for l in read_schematic(path).labels}

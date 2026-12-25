@@ -310,9 +310,9 @@ class TestParserStructure:
 class TestWriteFile:
     def test_atomic_write_preserves_mode_and_leaves_no_temp(self, tmp_path):
         path = tmp_path / "board.kicad_pcb"
-        path.write_text("(old)\n")
+        path.write_text("(kicad_pcb (old 1))\n")
         os.chmod(path, 0o640)
-        write_file(str(path), parse("(new (x 1))"))
-        assert path.read_text() == "(new\n\t(x 1)\n)\n"
+        write_file(str(path), parse("(kicad_pcb (x 1))"))
+        assert path.read_text() == "(kicad_pcb\n\t(x 1)\n)\n"
         assert (os.stat(path).st_mode & 0o777) == 0o640
         assert os.listdir(tmp_path) == ["board.kicad_pcb"]

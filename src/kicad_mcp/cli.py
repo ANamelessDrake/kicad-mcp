@@ -11,6 +11,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+from .guard import BOARD, edits
 from .types import DRCViolation, ERCViolation, Point
 
 
@@ -278,6 +279,7 @@ def export_position_file(
     return output_path
 
 
+@edits(BOARD, via_pcbnew=True, must_exist=False)
 def export_manufacturing(
     file_path: str,
     output_dir: str,
@@ -547,6 +549,7 @@ def export_dsn(file_path: str, output_path: str) -> str:
     return output_path
 
 
+@edits(BOARD, via_pcbnew=True)
 def fill_zones(file_path: str) -> dict:
     """Fill all copper zones with pcbnew's zone filler and save the board.
 
@@ -566,6 +569,7 @@ def fill_zones(file_path: str) -> dict:
     return {"filled_zones": count}
 
 
+@edits(BOARD, via_pcbnew=True)
 def set_copper_layers(file_path: str, count: int, power_layers: list[str] | None = None) -> dict:
     """Set the board's copper layer count and mark inner layers as power planes.
 

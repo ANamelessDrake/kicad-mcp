@@ -6,38 +6,54 @@ JSON, custom rules in the .kicad_dru text file.
 
 from __future__ import annotations
 
+import functools
 import json
-import os
-import tempfile
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any, TypeVar
 
-# Board constraint keys KiCad 8 stores under board.design_settings.rules (mm)
-DESIGN_RULE_KEYS = (
-    "min_clearance",
-    "min_connection",
-    "min_copper_edge_clearance",
-    "min_hole_clearance",
-    "min_hole_to_hole",
-    "min_microvia_diameter",
-    "min_microvia_drill",
-    "min_resolved_spokes",
-    "min_silk_clearance",
-    "min_text_height",
-    "min_text_thickness",
-    "min_through_hole_diameter",
-    "min_track_width",
-    "min_via_annular_width",
-    "min_via_diameter",
-    "solder_mask_to_copper_clearance",
-)
+from . import validate
+from .guard import atomic_write_text, file_lock
+
+_F = TypeVar("_F", bound=Callable[..., Any])
+
+# Board constraints KiCad 8 stores under board.design_settings.rules, with the
+# range it accepts (board_design_settings.cpp). A value outside it is ignored
+# on load and the default used instead. All in mm except min_resolved_spokes.
+_DESIGN_RULE_RANGES = {
+    "min_clearance": (0, 25),
+    "min_connection": (0, 100),
+    "min_copper_edge_clearance": (-0.01, 25),  # -0.01 selects the KiCad 5 method
+    "min_hole_clearance": (0, 100),
+    "min_hole_to_hole": (0, 10),
+    "min_microvia_diameter": (0, 10),
+    "min_microvia_drill": (0, 10),
+    "min_resolved_spokes": (0, 99),
+    "min_silk_clearance": (0, 100),
+    "min_text_height": (0, 100),
+    "min_text_thickness": (0, 25),
+    "min_through_hole_diameter": (0, 25),
+    "min_track_width": (0, 25),
+    "min_via_annular_width": (0, 25),
+    "min_via_diameter": (0, 25),
+    "solder_mask_to_copper_clearance": (0, 25),
+}
+DESIGN_RULE_KEYS = tuple(_DESIGN_RULE_RANGES)
 
 _NET_CLASS_NUMBERS = ("clearance", "track_width", "via_diameter", "via_drill",
                       "diff_pair_width", "diff_pair_gap")
 
 
+_PROJECT_FILE_SUFFIXES = (".kicad_pro", ".kicad_pcb", ".kicad_sch", ".kicad_dru")
+
+
 def project_path(path: str) -> Path:
     """The .kicad_pro that belongs with a .kicad_pro, .kicad_pcb or .kicad_sch path."""
     p = Path(path)
+    if p.suffix not in _PROJECT_FILE_SUFFIXES:
+        raise ValueError(
+            f"Not a project file: {p} (expected a .kicad_pro, .kicad_pcb or .kicad_sch path)."
+        )
     return p if p.suffix == ".kicad_pro" else p.with_suffix(".kicad_pro")
 
 
@@ -45,31 +61,25 @@ def _load(path: str) -> tuple[Path, dict]:
     pro = project_path(path)
     if not pro.exists():
         raise FileNotFoundError(f"Project file not found: {pro}")
-    return pro, json.loads(pro.read_text(encoding="utf-8"))
+    data = json.loads(pro.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"{pro} is not a KiCad project file.")
+    return pro, data
 
 
-def _write_text(target: Path, text: str) -> None:
-    fd, tmp = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(text)
-        # mkstemp creates 0600; keep the target's mode, or use the umask default
-        if target.exists():
-            os.chmod(tmp, target.stat().st_mode & 0o7777)
-        else:
-            umask = os.umask(0)
-            os.umask(umask)
-            os.chmod(tmp, 0o666 & ~umask)
-        os.replace(tmp, target)
-    except BaseException:
-        if os.path.exists(tmp):
-            os.unlink(tmp)
-        raise
+def _locks_project(fn: _F) -> _F:
+    """Hold the project's lock while fn(path, ...) reads, changes and writes its settings."""
+    @functools.wraps(fn)
+    def wrapper(path: str, *args: Any, **kwargs: Any) -> Any:
+        with file_lock(project_path(path), operation=fn.__name__):
+            return fn(path, *args, **kwargs)
+
+    return wrapper  # type: ignore[return-value]
 
 
 def _save(pro: Path, data: dict) -> None:
     # KiCad writes 2-space indented JSON with a trailing newline
-    _write_text(pro, json.dumps(data, indent=2) + "\n")
+    atomic_write_text(pro, json.dumps(data, indent=2) + "\n")
 
 
 def list_net_classes(path: str) -> dict:
@@ -85,6 +95,7 @@ def list_net_classes(path: str) -> dict:
     }
 
 
+@_locks_project
 def set_net_class(
     path: str,
     name: str,
@@ -112,9 +123,7 @@ def set_net_class(
     for key, value in (("clearance", clearance), ("track_width", track_width),
                        ("via_diameter", via_diameter), ("via_drill", via_drill)):
         if value is not None:
-            if value <= 0:
-                raise ValueError(f"{key} must be positive")
-            cls[key] = value
+            cls[key] = validate.size(value, key)
     if (cls.get("via_drill") or 0) >= (cls.get("via_diameter") or 0) > 0:
         raise ValueError("via_drill must be smaller than via_diameter")
 
@@ -137,18 +146,32 @@ def set_net_class(
     }
 
 
+def _check_design_rule(key: str, value: float) -> float:
+    low, high = _DESIGN_RULE_RANGES[key]
+    if key == "min_resolved_spokes":
+        value = validate.count(value, key, minimum=0)
+    elif not low <= validate.number(value, key):
+        raise ValueError(f"{key} must be at least {low} mm, not {value}.")
+    if value > high:
+        raise ValueError(f"{key} is {value}, above KiCad's maximum of {high}.")
+    return value
+
+
+@_locks_project
 def set_design_rules(path: str, rules: dict[str, float]) -> dict:
     """Update board-wide constraints (Board Setup > Constraints), in mm."""
     unknown = sorted(set(rules) - set(DESIGN_RULE_KEYS))
     if unknown:
         raise ValueError(f"Unknown rule(s) {unknown}; valid keys: {', '.join(DESIGN_RULE_KEYS)}")
+    checked = {key: _check_design_rule(key, value) for key, value in rules.items()}
     pro, data = _load(path)
     current = data.setdefault("board", {}).setdefault("design_settings", {}).setdefault("rules", {})
-    current.update(rules)
+    current.update(checked)
     _save(pro, data)
     return dict(current)
 
 
+@_locks_project
 def set_custom_rules(path: str, rules: str) -> str:
     """Write the project's custom DRC rules file (<project>.kicad_dru).
 
@@ -173,6 +196,9 @@ def set_custom_rules(path: str, rules: str) -> str:
         raise ValueError("Unbalanced parentheses or quotes in rules")
     if not text.startswith("(version"):
         text = "(version 1)\n" + text
-    target = project_path(path).with_suffix(".kicad_dru")
-    _write_text(target, text + "\n")
+    pro = project_path(path)
+    if not pro.exists() and not Path(path).exists():
+        raise FileNotFoundError(f"Project file not found: {pro}")
+    target = pro.with_suffix(".kicad_dru")
+    atomic_write_text(target, text + "\n")
     return str(target)
