@@ -11,7 +11,9 @@ from pathlib import Path
 
 import pytest
 
-from kicad_mcp import board_edit, board_queries, board_read, board_repair, cli, guard, pcb, project, schematic
+from kicad_mcp import (
+    board_edit, board_queries, board_read, board_repair, cli, guard, pcb, project, routing, schematic,
+)
 from kicad_mcp.sexp_parser import parse_file
 from tests.conftest import needs_footprint_libs, needs_pcbnew, needs_symbol_libs
 
@@ -364,7 +366,7 @@ class TestLocking:
             held.update({p: _locked_elsewhere(p) for p in (board, project_file)})
             return {}
 
-        monkeypatch.setattr(pcb, "_autoroute_freerouting", route)
+        monkeypatch.setattr(routing, "_autoroute_freerouting", route)
         pcb.autoroute(str(board))
         assert held == {board: True, project_file: True}
 

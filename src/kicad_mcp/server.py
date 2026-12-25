@@ -15,9 +15,9 @@ from pathlib import Path
 from mcp.server.fastmcp import Image
 
 from . import (
-    autowire, board_edit, board_queries, board_read, board_repair, bom, checks, cli, jlcpcb,
-    libinfo, library, libtables, netlist, netquery, pcb, project, render, schematic,
-    sheet_items, sheets,
+    autowire, board_edit, board_queries, board_read, board_repair, bom, checks, cli, fab, jlcpcb,
+    libinfo, library, libtables, netlist, netquery, newproject, pcb, project, render, routing,
+    schematic, sheet_items, sheets, sync,
 )
 from .threaded_mcp import ThreadedFastMCP
 
@@ -1483,8 +1483,144 @@ def pcb_place_footprint_array(
 
 
 @mcp.tool()
+def project_create(
+    file_path: str,
+    copper_layers: int = 2,
+    board_width: float | None = None,
+    board_height: float | None = None,
+    outline_points: list[list[float]] | None = None,
+    fab_preset: str | None = None,
+) -> dict:
+    """Create a KiCad project: .kicad_pro, an empty schematic and an empty board.
+
+    Args:
+        file_path: Path of the .kicad_pro to create; the schematic and board get
+            the same name. The folder is created if it doesn't exist.
+        copper_layers: 2 (default), 4, 6, ... up to 32. More than 2 needs the
+            pcbnew Python module.
+        board_width, board_height: Size in mm of a rectangular board outline
+            with its top left corner at (50, 50). Give both or neither.
+        outline_points: Corners [[x, y], ...] in mm of another outline instead.
+        fab_preset: Start with a manufacturer's limits as board constraints; see
+            project_apply_fab_preset for the names.
+
+    Fails without changing anything if one of the three files exists. Returns
+    the paths of the project, schematic and board.
+    """
+    logger.info("project_create: %s", file_path)
+    if (board_width is None) != (board_height is None):
+        raise ValueError("Give both board_width and board_height, or neither.")
+    outline = [tuple(p) for p in outline_points] if outline_points is not None else None
+    if board_width is not None:
+        if outline is not None:
+            raise ValueError("Give either a board size or outline_points, not both.")
+        outline = newproject.rectangle(board_width, board_height)
+    return newproject.create_project(file_path, copper_layers, outline, fab_preset)
+
+
+@mcp.tool()
+def project_add_library(
+    file_path: str,
+    library_path: str,
+    name: str | None = None,
+    description: str = "",
+    replace: bool = False,
+) -> dict:
+    """Register a symbol or footprint library in the project's library table.
+
+    Its items can then be used as "name:item", here and in KiCad. KiCad has to
+    reopen the project to see it.
+
+    Args:
+        file_path: Path to the .kicad_pro, .kicad_pcb or .kicad_sch file.
+        library_path: A .kicad_sym file or a .pretty folder. Inside the project
+            or relative to its folder, it is stored with ${KIPRJMOD} so that the
+            project can be moved.
+        name: Nickname (default: the file name without suffix).
+        description: Text for KiCad's library manager.
+        replace: Let an existing nickname in this table point to this library.
+            Otherwise that is an error.
+
+    Returns status ("added", "replaced" or "unchanged"), kind, name, uri, table,
+    and a note if it hides one of KiCad's own libraries.
+    """
+    logger.info("project_add_library: %s", library_path)
+    return newproject.add_library(file_path, library_path, name, description, replace)
+
+
+@mcp.tool()
+def project_delete_net_class(file_path: str, name: str) -> dict:
+    """Delete a net class. Its nets go back to the Default class.
+
+    Args:
+        file_path: Path to the .kicad_pro, .kicad_pcb or .kicad_sch file.
+        name: Net class name. "Default" can't be deleted.
+
+    Returns the name and the net-name patterns that were assigned to it.
+    """
+    logger.info("project_delete_net_class: %s", name)
+    return project.delete_net_class(file_path, name)
+
+
+@mcp.tool()
+def project_get_design_rules(file_path: str) -> dict:
+    """Read the board-wide constraints (KiCad Board Setup > Constraints).
+
+    Args:
+        file_path: Path to the .kicad_pro, .kicad_pcb or .kicad_sch file.
+
+    Returns rules, with a value for every key project_set_design_rules accepts
+    (mm; min_resolved_spokes is a count), and defaults: the keys that the
+    project doesn't set, for which KiCad's default is given.
+    """
+    return project.get_design_rules(file_path)
+
+
+@mcp.tool()
+def project_apply_fab_preset(file_path: str, preset: str) -> dict:
+    """Set the board constraints to a manufacturer's limits, for DRC to check.
+
+    Presets (1 oz copper, limits without surcharge, from
+    https://jlcpcb.com/capabilities/pcb-capabilities on 2026-12-24):
+    - "jlcpcb-2layer": track and clearance 0.1 mm
+    - "jlcpcb-4layer": track and clearance 0.09 mm (4 or more layers)
+    Both: hole 0.2, via 0.45, hole to hole 0.2, hole to copper 0.2, copper to
+    edge 0.2, silkscreen to pad 0.15, text 1.0 high and 0.15 thick.
+
+    These are limits, not recommended values, and overwrite the constraints of
+    the same name. Net classes and other constraints stay as they are.
+
+    Args:
+        file_path: Path to the .kicad_pro, .kicad_pcb or .kicad_sch file.
+        preset: Name of the preset.
+
+    Returns the constraints now stored, net_classes_below_limits ([{net_class,
+    setting, value, minimum}]) and notes on limits KiCad can't express this way.
+    """
+    logger.info("project_apply_fab_preset: %s", preset)
+    return fab.apply_preset(file_path, preset)
+
+
+@mcp.tool()
+def project_get_custom_rules(file_path: str) -> dict:
+    """Read the project's custom DRC rules (<project>.kicad_dru).
+
+    To change one rule, edit text and pass all of it to project_set_custom_rules.
+
+    Args:
+        file_path: Path to the .kicad_pro, .kicad_pcb or .kicad_sch file.
+
+    Returns path, exists, text (the whole file) and rules ([{name, condition,
+    layer, severity, constraints}]; only what a rule has).
+    """
+    return project.get_custom_rules(file_path)
+
+
+@mcp.tool()
 def project_list_net_classes(file_path: str) -> dict:
     """List net classes and their net-name patterns from the project file.
+
+    A design without a project file has KiCad's defaults: one class, Default.
 
     Args:
         file_path: Path to the .kicad_pro, .kicad_pcb or .kicad_sch file.
@@ -1518,6 +1654,8 @@ def project_set_net_class(
         nets: Net names to assign to this class.
         clearance, track_width, via_diameter, via_drill: Values in mm.
 
+    Creates the .kicad_pro if the board or schematic doesn't have one yet.
+
     Returns the class settings and its nets.
     """
     logger.info("project_set_net_class: %s nets=%s", name, nets)
@@ -1541,6 +1679,8 @@ def project_set_design_rules(file_path: str, rules: dict[str, float]) -> dict:
         file_path: Path to the .kicad_pro, .kicad_pcb or .kicad_sch file.
         rules: Mapping of rule key to value. min_resolved_spokes is a count, the
             rest are mm. Values KiCad would ignore as out of range are an error.
+
+    Creates the .kicad_pro if the board or schematic doesn't have one yet.
 
     Returns the full set of stored constraints.
     """
@@ -1656,6 +1796,8 @@ def pcb_autoroute(
     strategy: str = "freerouting",
     max_passes: int = 20,
     ignore_net_classes: list[str] | None = None,
+    keep_existing_tracks: bool = False,
+    refill_zones: bool = False,
 ) -> dict:
     """Route a PCB automatically.
 
@@ -1663,10 +1805,16 @@ def pcb_autoroute(
     fail; other files and read-only tools are not affected.
 
     Strategies:
-    - "freerouting" (default): Freerouting (requires pcbnew Python module + Java).
-      Errors are reported; there is no silent fallback. "auto" is an alias.
+    - "freerouting" (default): Freerouting (requires pcbnew Python module and
+      Java 21 or later). Errors are reported; there is no silent fallback.
+      "auto" is an alias.
     - "simple": rough L-shaped routing with no obstacle avoidance. Expect DRC
       errors; use it only as a starting point.
+
+    Freerouting works on a copy: only tracks and vias change in the board, and
+    nothing at all if it fails. Existing unlocked tracks and vias may be moved
+    or replaced unless keep_existing_tracks is set. A board needs a closed
+    outline and footprints with unique references.
 
     The simple router chains each net's pads with L-shaped tracks on a layer
     both pads reach. If a GND zone exists, surface-mount GND pads get a short
@@ -1674,21 +1822,36 @@ def pcb_autoroute(
 
     Args:
         file_path: Path to the .kicad_pcb file.
-        freerouting_jar: Path to freerouting.jar (auto-downloaded if not specified).
-        timeout: Max seconds for Freerouting (default 300).
+        freerouting_jar: Path to freerouting.jar. By default FREEROUTING_JAR, or
+            else version 2.1.0, downloaded once and verified.
+        timeout: Seconds Freerouting may route (default 300). When they are over,
+            what it has routed so far is kept. It is killed, without changing
+            the board, if it hasn't stopped 60 s later.
         strategy: "freerouting" or "simple".
-        max_passes: Freerouting optimisation passes (default 20).
+        max_passes: Limit on Freerouting's routing passes (default 20). It stops
+            earlier when everything is routed or nothing improves.
         ignore_net_classes: Net classes Freerouting leaves unrouted, e.g.
-            ["GND"] when pours and stitching vias connect ground. Copper
-            zones are removed from the exported DSN automatically (Freerouting
-            treats them as obstacles); refill zones after routing.
+            ["GND"] when pours and stitching vias connect ground. Freerouting
+            doesn't see copper zones (it would treat them as obstacles), but
+            it respects rule areas.
+        keep_existing_tracks: Leave all existing tracks and vias as they are and
+            only add new ones. Locked ones always stay.
+        refill_zones: Refill copper zones around the new tracks and save them.
+            Otherwise run pcb_fill_zones afterwards.
 
-    Returns status JSON with method used and routing statistics.
+    For Freerouting, returns status ("success" only if nothing is left to route,
+    otherwise "incomplete"), before and after ({tracks, vias, length_mm,
+    unrouted}; unrouted counts missing connections with zones filled),
+    unrouted_nets ([{net, missing, example}], up to 50), ignored_nets_unrouted,
+    passes, timed_out, zones_refilled and a note on what to do next. For
+    "simple", returns status, traces_added, vias_added, nets_routed and unrouted.
     """
     logger.info("pcb_autoroute: %s strategy=%s", file_path, strategy)
-    result = pcb.autoroute(file_path, freerouting_jar, timeout, strategy,
-                           max_passes, ignore_net_classes)
-    logger.info("pcb_autoroute: completed via %s", result.get("method", "unknown"))
+    result = routing.autoroute(
+        file_path, freerouting_jar, timeout, strategy, max_passes, ignore_net_classes,
+        keep_existing_tracks, refill_zones,
+    )
+    logger.info("pcb_autoroute: %s via %s", result["status"], result["method"])
     return result
 
 
@@ -2539,27 +2702,47 @@ def get_netlist(
 
 
 @mcp.tool()
-def sync_schematic_to_pcb(schematic_path: str, pcb_path: str) -> dict:
-    """Update PCB from schematic: nets, footprints, and pad net assignments.
+def sync_schematic_to_pcb(
+    schematic_path: str, pcb_path: str, delete_extra: bool = False, dry_run: bool = False,
+) -> dict:
+    """Update PCB from schematic, like KiCad's "Update PCB from Schematic".
 
-    Exports a netlist from the schematic via kicad-cli, then:
-    1. Adds missing net declarations to the PCB
-    2. Places missing footprints (spaced out for manual arrangement)
-    3. Updates pad-to-net assignments on all footprints to match the netlist
+    Footprints are matched to symbols by the symbol's UUID (so renumbered parts
+    keep their place), then by reference. For each match, the reference, value,
+    fields, DNP and exclude-from-BOM flags and all pad nets are brought in line
+    with the schematic. If the symbol now asks for another footprint, the old
+    one is replaced at the same position, side and rotation. Pads whose symbol
+    pin is gone lose their net.
 
-    If kicad-cli is unavailable it falls back to reading the schematic, which
-    can add footprints but not pad nets; "netlist_source" and "warnings" in
-    the result say when that happened.
+    Missing footprints are added on the front, packed by size beside the board
+    outline and grouped by sheet, ready to be moved into place. Tracks, vias
+    and zones follow a net when all of its pads moved to one other net (as when
+    it is renamed). Unused net declarations are removed. Run DRC afterwards if
+    footprints or nets changed under existing tracks.
+
+    If kicad-cli can't export the netlist, only missing footprints of the root
+    sheet are added; "netlist_source" and "warnings" say when that happened.
 
     Args:
-        schematic_path: Path to the .kicad_sch file.
+        schematic_path: Path to the root .kicad_sch file (sub-sheets are included).
         pcb_path: Path to the .kicad_pcb file (created if it doesn't exist).
+        delete_extra: Also delete footprints that aren't in the schematic, except
+            locked ones and those marked "not in schematic" (board only). By
+            default they are kept and listed in not_in_schematic.
+        dry_run: Report what would change without writing anything.
 
-    Returns a summary: added_nets (only newly declared ones), added_footprints,
-    skipped_footprints (with reasons), updated_pads, netlist_source.
+    Returns changed (whether anything did, or would), updated_footprints ([{ref,
+    then [old, new] for each of reference, value, footprint, dnp,
+    exclude_from_bom and fields.<name> that changed, and linked_to_symbol if its
+    link to the symbol or sheet was set}]), added_footprints,
+    deleted_footprints, not_in_schematic ([{ref, footprint, uuid}]),
+    skipped_footprints ([{ref, reason}]: parts without a usable footprint),
+    added_nets, removed_nets, updated_pads and cleared_pads (counts),
+    renamed_copper ([{from, to, items}]), stale_copper (tracks, vias and zones on
+    nets that no longer have pads), warnings, netlist_source.
     """
     logger.info("sync_schematic_to_pcb: %s -> %s", schematic_path, pcb_path)
-    return pcb.sync_from_schematic(schematic_path, pcb_path)
+    return sync.sync_from_schematic(schematic_path, pcb_path, delete_extra, dry_run)
 
 
 # ── JLCPCB Tools ────────────────────────────────────────────────────────────

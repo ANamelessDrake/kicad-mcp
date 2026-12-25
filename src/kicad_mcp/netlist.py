@@ -6,6 +6,9 @@ import fnmatch
 import re
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
+from pathlib import Path
+
+from . import hierarchy
 
 
 @dataclass
@@ -17,6 +20,17 @@ class Component:
     fields: dict[str, str] = field(default_factory=dict)
     dnp: bool = False
     in_bom: bool = True
+    on_board: bool = True
+    uuids: list[str] = field(default_factory=list)  # one per unit
+    sheet_path: str = "/"  # UUIDs of the sheets above it: "/" or "/<uuid>/.../"
+    sheet_name: str = ""  # name of its sheet, "" on the root sheet
+    sheet_file: str = ""
+    footprint_filters: str = ""
+
+    @property
+    def path(self) -> str:
+        """The link to the symbol that KiCad stores in a footprint's (path ...)."""
+        return self.sheet_path + self.uuids[0] if self.uuids else ""
 
 
 @dataclass
@@ -43,7 +57,8 @@ def parse_xml(path: str) -> Netlist:
     root = ET.parse(path).getroot()
     result = Netlist()
     for comp in root.iterfind("components/comp"):
-        flags = {p.get("name") for p in comp.iterfind("property")}
+        flags = {p.get("name"): p.get("value", "") for p in comp.iterfind("property")}
+        sheet = comp.find("sheetpath")
         result.components.append(Component(
             ref=comp.get("ref", ""),
             value=comp.findtext("value") or "",
@@ -51,6 +66,12 @@ def parse_xml(path: str) -> Netlist:
             fields={f.get("name", ""): f.text or "" for f in comp.iterfind("fields/field")},
             dnp="dnp" in flags,
             in_bom="exclude_from_bom" not in flags,
+            on_board="exclude_from_board" not in flags,
+            uuids=(comp.findtext("tstamps") or "").split(),
+            sheet_path=sheet.get("tstamps", "/") if sheet is not None else "/",
+            sheet_name=flags.get("Sheetname", ""),
+            sheet_file=flags.get("Sheetfile", ""),
+            footprint_filters=flags.get("ki_fp_filters", ""),
         ))
     for net in root.iterfind("nets/net"):
         result.nets[net.get("name", "")] = [
@@ -59,6 +80,30 @@ def parse_xml(path: str) -> Netlist:
             for node in net.iterfind("node")
         ]
     return result
+
+
+def power_nets(schematic_path: str | Path) -> set[str]:
+    """Nets named by power symbols anywhere in the hierarchy.
+
+    KiCad's netlist leaves these out while nothing is connected to them. A
+    power symbol names a net through a power input pin; PWR_FLAG has none.
+    """
+    names: set[str] = set()
+    for root in hierarchy.load_design_tree(schematic_path).trees.values():
+        library = root.find("lib_symbols")
+        naming = {
+            str(sym.children[1]) for sym in (library.find_all("symbol") if library else [])
+            if sym.find("power") and any(
+                len(pin.children) > 1 and pin.children[1] == "power_in"
+                for unit in sym.find_all("symbol") for pin in unit.find_all("pin"))
+        }
+        for sym in root.find_all("symbol"):
+            if str(sym.find_value("lib_name") or sym.find_value("lib_id")) not in naming:
+                continue
+            for prop in sym.find_all("property"):
+                if len(prop.children) > 2 and prop.children[1] == "Value" and prop.children[2] != "":
+                    names.add(str(prop.children[2]))
+    return names
 
 
 def _net_matches(name: str, wanted: str) -> bool:

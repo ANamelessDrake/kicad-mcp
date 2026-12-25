@@ -8,12 +8,11 @@ import re
 import shutil
 import subprocess
 import tempfile
-import urllib.error
-import urllib.request
 from pathlib import Path
+from typing import Any
 
 from . import board_items, bom, checks, netlist
-from .guard import BOARD, SCHEMATIC, check_path, edits
+from .guard import BOARD, SCHEMATIC, atomic_write_text, check_path, edits
 from .sexp_parser import parse
 
 # Seconds. Generous, because dense boards take minutes on slow machines; the
@@ -21,6 +20,12 @@ from .sexp_parser import parse
 CHECK_TIMEOUT = 600
 EXPORT_TIMEOUT = 300
 EXPORT_3D_TIMEOUT = 900
+PCBNEW_TIMEOUT = 300
+
+# Bytes a pcbnew child may allocate: a backstop against KiCad running away on
+# a damaged file, far above what large boards need.
+PCBNEW_MEMORY = 8 << 30
+_SESSION_IMPORT_MEMORY = 2 << 30  # no zone filling there
 
 _pcbnew_python_cache: str | None = None
 
@@ -50,10 +55,38 @@ def _find_pcbnew_python() -> str | None:
     return None
 
 
-def _run_pcbnew(script: str, timeout: int = 60) -> str:
+def dies_with_parent() -> str:
+    """Python statements that make the running child end when this process does.
+
+    Without them, killing the server leaves its child working on its own. Only
+    Linux can do this.
+    """
+    return (
+        "import os, sys\n"
+        "if sys.platform == 'linux':\n"
+        "    import ctypes, signal\n"
+        "    ctypes.CDLL(None).prctl(1, signal.SIGKILL)\n"  # PR_SET_PDEATHSIG
+        f"    if os.getppid() != {os.getpid()}:\n"
+        "        os._exit(1)\n"
+    )
+
+
+def _limit_memory(limit: int) -> str:
+    """Python statements that make allocations beyond limit bytes fail. Linux only."""
+    return (
+        "if sys.platform == 'linux':\n"
+        "    import resource\n"
+        "    _hard = resource.getrlimit(resource.RLIMIT_DATA)[1]\n"
+        f"    _soft = {limit} if _hard == resource.RLIM_INFINITY else min({limit}, _hard)\n"
+        "    resource.setrlimit(resource.RLIMIT_DATA, (_soft, _hard))\n"
+    )
+
+
+def _run_pcbnew(script: str, timeout: int = 60, memory: int = PCBNEW_MEMORY) -> str:
     """Run a Python script that uses pcbnew, finding the right interpreter.
 
-    Returns stdout. Raises RuntimeError if pcbnew is not available.
+    Returns stdout. Raises RuntimeError if pcbnew is not available, or the
+    script fails, takes too long or needs more than memory bytes.
     Runs headless (DISPLAY unset) to prevent GUI initialization.
     """
     py = _find_pcbnew_python()
@@ -65,12 +98,15 @@ def _run_pcbnew(script: str, timeout: int = 60) -> str:
     env = {**__import__("os").environ, "DISPLAY": "", "WAYLAND_DISPLAY": ""}
     try:
         result = subprocess.run(
-            [py, "-c", script],
+            [py, "-c", dies_with_parent() + _limit_memory(memory) + script],
             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout, env=env,
         )
     except subprocess.TimeoutExpired as e:
         raise RuntimeError(f"pcbnew script timed out after {timeout} s.") from e
     if result.returncode != 0:
+        if "bad_alloc" in result.stderr or "MemoryError" in result.stderr:
+            raise RuntimeError(f"pcbnew needed more than {memory / (1 << 30):.3g} GB of memory and "
+                               "was stopped. The file may be damaged.")
         raise RuntimeError(f"pcbnew script failed: {result.stderr.strip() or result.stdout.strip()}")
     return result.stdout
 
@@ -452,69 +488,54 @@ def export_netlist(
     return output_path
 
 
-def _get_freerouting_jar() -> str:
-    """Find or download the Freerouting JAR. Returns path to the JAR."""
-    import os
-    import urllib.request
-
-    # Check env var first
-    jar_path = os.environ.get("FREEROUTING_JAR")
-    if jar_path and Path(jar_path).exists():
-        return jar_path
-
-    # Check cache
-    cache_dir = Path.home() / ".cache" / "kicad-mcp"
-    cached_jar = cache_dir / "freerouting.jar"
-    if cached_jar.exists():
-        return str(cached_jar)
-
-    # Download from GitHub releases
-    release_url = "https://api.github.com/repos/freerouting/freerouting/releases/latest"
-    try:
-        req = urllib.request.Request(release_url, headers={"User-Agent": "kicad-mcp/0.1"})
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            release = json.loads(resp.read().decode())
-
-        jar_url = None
-        for asset in release.get("assets", []):
-            name = asset.get("name", "")
-            if name.endswith(".jar") and "freerouting" in name.lower():
-                jar_url = asset["browser_download_url"]
-                break
-
-        if not jar_url:
-            raise RuntimeError(
-                "Could not find Freerouting JAR in latest release. "
-                "Download manually from https://github.com/freerouting/freerouting/releases "
-                "and set FREEROUTING_JAR env var."
-            )
-
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        req = urllib.request.Request(jar_url, headers={"User-Agent": "kicad-mcp/0.1"})
-        with urllib.request.urlopen(req, timeout=120) as resp:
-            cached_jar.write_bytes(resp.read())
-
-        return str(cached_jar)
-    except (urllib.error.URLError, OSError) as e:
-        raise RuntimeError(
-            f"Failed to download Freerouting: {e}. "
-            "Download manually from https://github.com/freerouting/freerouting/releases "
-            "and set FREEROUTING_JAR env var."
-        ) from e
-
-
 def export_dsn(file_path: str, output_path: str) -> str:
-    """Export PCB to Specctra DSN format for autorouting.
+    """Export PCB to Specctra DSN format for autorouting, using pcbnew.
 
-    Uses pcbnew via subprocess (auto-detects the Python that has pcbnew).
+    Raises RuntimeError if KiCad can't export the board, e.g. because two
+    footprints have the same reference.
     """
     _run_pcbnew(
-        f"import pcbnew; "
-        f"board = pcbnew.LoadBoard({file_path!r}); "
-        f"pcbnew.ExportSpecctraDSN(board, {output_path!r}); "
-        f"print('ok')"
+        "import pcbnew\n"
+        f"board = pcbnew.LoadBoard({str(file_path)!r})\n"
+        f"if not pcbnew.ExportSpecctraDSN(board, {str(output_path)!r}):\n"
+        "    raise SystemExit('KiCad could not export the board as Specctra DSN. Every '\n"
+        "                     'footprint needs a reference that no other footprint has.')\n",
+        timeout=PCBNEW_TIMEOUT,
     )
     return output_path
+
+
+def _edit_with_pcbnew(
+    file_path: str, statements: str, timeout: int, memory: int = PCBNEW_MEMORY,
+) -> str:
+    """Run statements on `board`, loaded from file_path, and save it. Returns stdout.
+
+    pcbnew writes files in place, so it saves to a temporary folder and only
+    a complete file replaces the board. A child that outlives this process
+    can't touch the design either.
+    """
+    path = Path(file_path)
+    project = path.with_suffix(".kicad_pro")
+    text = path.read_text(encoding="utf-8")
+    # Boards from KiCad 5 hold net classes that now belong in the project file
+    with_project = "(net_class " in text
+    with tempfile.TemporaryDirectory(prefix="kicad_mcp_") as tmp:
+        saved = Path(tmp) / path.name
+        out = _run_pcbnew(
+            "import pcbnew\n"
+            f"board = pcbnew.LoadBoard({str(file_path)!r})\n"
+            f"{statements.rstrip()}\n"
+            f"if not pcbnew.SaveBoard({str(saved)!r}, board, {not with_project}):\n"
+            "    raise SystemExit('KiCad could not save the board')\n",
+            timeout=timeout, memory=memory,
+        )
+        if not saved.is_file():
+            raise RuntimeError(f"pcbnew did not save {path.name}; the board was not changed.")
+        saved_project = saved.with_suffix(".kicad_pro")
+        if with_project and saved_project.is_file():
+            atomic_write_text(project, saved_project.read_text(encoding="utf-8"))
+        atomic_write_text(path, saved.read_text(encoding="utf-8"))
+    return out
 
 
 @edits(BOARD, via_pcbnew=True)
@@ -524,14 +545,12 @@ def fill_zones(file_path: str) -> dict:
     Zone fills are stored in the board file; Gerber export and DRC use the
     stored fill, so boards edited outside the GUI must be refilled first.
     """
-    out = _run_pcbnew(
-        f"import pcbnew; "
-        f"board = pcbnew.LoadBoard({file_path!r}); "
-        f"zones = board.Zones(); "
-        f"pcbnew.ZONE_FILLER(board).Fill(zones); "
-        f"board.Save({file_path!r}); "
-        f"print('zones', len(zones))",
-        timeout=300,
+    out = _edit_with_pcbnew(
+        file_path,
+        "zones = board.Zones()\n"
+        "pcbnew.ZONE_FILLER(board).Fill(zones)\n"
+        "print('zones', len(zones))\n",
+        timeout=PCBNEW_TIMEOUT,
     )
     count = next((int(line.split()[1]) for line in out.splitlines() if line.startswith("zones ")), 0)
     return {"filled_zones": count}
@@ -548,85 +567,88 @@ def set_copper_layers(file_path: str, count: int, power_layers: list[str] | None
     if count < 2 or count % 2:
         raise ValueError("count must be an even number >= 2")
     power_layers = power_layers or []
-    out = _run_pcbnew(
-        "import pcbnew\n"
-        f"board = pcbnew.LoadBoard({file_path!r})\n"
+    out = _edit_with_pcbnew(
+        file_path,
         f"board.SetCopperLayerCount({count})\n"
         f"for name in {power_layers!r}:\n"
         "    lid = board.GetLayerID(name)\n"
         "    if lid < 0 or not board.IsLayerEnabled(lid):\n"
         "        raise SystemExit('unknown or disabled layer ' + name)\n"
         "    board.SetLayerType(lid, pcbnew.LT_POWER)\n"
-        f"board.Save({file_path!r})\n"
         "print('layers', board.GetCopperLayerCount())\n",
+        timeout=PCBNEW_TIMEOUT,
     )
     layers = next((int(line.split()[1]) for line in out.splitlines() if line.startswith("layers ")), 0)
     return {"copper_layers": layers, "power_layers": power_layers}
 
 
-def import_ses(pcb_path: str, ses_path: str) -> str:
-    """Import Specctra SES (routed session) back into PCB.
+_SES_STRING_QUOTE_RE = re.compile(r"\(\s*string_quote\s+\S\s*\)")
+_SES_TOKEN_RE = re.compile(r"\(\s*([^\s()]*)|\)")
 
-    Uses pcbnew via subprocess (auto-detects the Python that has pcbnew).
+
+def _check_session(ses_path: str) -> None:
+    """Raise RuntimeError unless a Specctra session file is complete.
+
+    KiCad 8 must never see one that is cut off: it reads the session's name up
+    to the next "(", and at the end of the file goes on for ever, using up
+    all memory.
     """
-    _run_pcbnew(
-        f"import pcbnew; "
-        f"board = pcbnew.LoadBoard({pcb_path!r}); "
-        f"pcbnew.ImportSpecctraSES(board, {ses_path!r}); "
-        f"board.Save({pcb_path!r}); "
-        f"print('ok')"
+    def damaged(why: str) -> RuntimeError:
+        return RuntimeError(f"{ses_path} is not a complete Specctra session file: {why}.")
+
+    try:
+        text = Path(ses_path).read_text(encoding="utf-8", errors="replace")
+    except OSError as e:
+        raise RuntimeError(f"Can't read the routed session file: {e}") from e
+    # Parentheses in names don't count; Specctra strings end on their line
+    text = re.sub(r'"[^"\n]*"', "name", _SES_STRING_QUOTE_RE.sub("", text))
+    if '"' in text:
+        raise damaged("a quoted name has no end")
+    open_tags: list[str] = []
+    sections: set[tuple[str, ...]] = set()
+    end = 0
+    for token in _SES_TOKEN_RE.finditer(text):
+        if token[1] is None:
+            if not open_tags:
+                raise damaged("it has too many closing parentheses")
+            open_tags.pop()
+        else:
+            if not open_tags and sections:
+                raise damaged("something follows the session")
+            open_tags.append(token[1])
+            sections.add(tuple(open_tags[:3]))
+        end = token.end()
+    if open_tags:
+        raise damaged("it is cut off")
+    if ("session",) not in sections or text[:text.find("(")].strip() or text[end:].strip():
+        raise damaged("it is not one (session ...) list")
+    if ("session", "routes", "library_out") not in sections:
+        raise damaged("it has no routes")
+
+
+def import_ses(pcb_path: str, ses_path: str) -> str:
+    """Import a Specctra session (routed tracks and vias) into a board, using pcbnew.
+
+    KiCad replaces all tracks and vias that aren't locked by those in the
+    session. Raises RuntimeError if the session is incomplete or can't be read.
+    """
+    _check_session(ses_path)
+    _edit_with_pcbnew(
+        pcb_path,
+        f"if not pcbnew.ImportSpecctraSES(board, {str(ses_path)!r}):\n"
+        "    raise SystemExit('KiCad could not read the routed session file')\n",
+        timeout=PCBNEW_TIMEOUT, memory=_SESSION_IMPORT_MEMORY,
     )
     return pcb_path
 
 
-def run_freerouting(
-    dsn_path: str,
-    output_ses_path: str,
-    freerouting_jar: str | None = None,
-    timeout: int = 300,
-    max_passes: int = 20,
-    ignore_net_classes: list[str] | None = None,
-) -> str:
-    """Run the Freerouting autorouter on a DSN file.
+_MOVED = ("run_freerouting", "_get_freerouting_jar")
 
-    ignore_net_classes: net classes to leave unrouted, e.g. a GND class that
-    copper pours and stitching vias will connect.
-    """
-    java = shutil.which("java")
-    if not java:
-        raise RuntimeError(
-            "Java not found. Freerouting requires a Java runtime. "
-            "Install Java (e.g., 'sudo dnf install java-latest-openjdk' or "
-            "'sudo apt install default-jre')."
-        )
 
-    jar_path = freerouting_jar or _get_freerouting_jar()
+def __getattr__(name: str) -> Any:
+    """Keep functions that moved to the freerouting module importable from here."""
+    if name in _MOVED:
+        from . import freerouting
 
-    cmd = [
-        java, "-jar", jar_path,
-        "-de", dsn_path,
-        "-do", output_ses_path,
-        "-mp", str(max_passes),
-        # 2.x ignores -mp and opens a window unless these are given
-        f"--router.max_passes={max_passes}",
-        "--gui.enabled=false",
-    ]
-    if ignore_net_classes:
-        cmd += ["-inc", ",".join(ignore_net_classes)]
-
-    env = {**os.environ, "DISPLAY": "", "WAYLAND_DISPLAY": ""}
-    result = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout, env=env)
-    if result.returncode != 0:
-        output = result.stderr.strip() or result.stdout.strip()
-        if "UnsupportedClassVersionError" in output:
-            raise RuntimeError(
-                f"{jar_path} needs a newer Java than the one installed. Install a newer "
-                "JDK or use an older Freerouting release (2.1.0 runs on Java 21) via "
-                "freerouting_jar or the FREEROUTING_JAR env var."
-            )
-        raise RuntimeError(f"Freerouting failed: {output}")
-
-    if not Path(output_ses_path).exists():
-        raise RuntimeError("Freerouting completed but no SES output was generated.")
-
-    return output_ses_path
+        return getattr(freerouting, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
