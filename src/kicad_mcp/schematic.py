@@ -10,10 +10,14 @@ import copy
 import math
 import re
 import uuid
+from collections.abc import Iterable
+from dataclasses import dataclass
 from pathlib import Path
 
-from . import library, libtables, validate
+from . import library, libtables, validate, wiring
+from .design_edits import annotate, rename_label, rename_reference  # noqa: F401
 from .guard import SCHEMATIC, edits
+from .hierarchy import SheetReferences, node_uuid, sheet_file, sheet_name
 from .sexp_parser import (
     QuotedString,
     SexpList,
@@ -22,7 +26,20 @@ from .sexp_parser import (
     parse,
     write_file,
 )
-from .types import LabelInfo, PinInfo, Point, SchematicData, SymbolInstance, WireInfo
+from .types import (
+    BusEntryInfo,
+    LabelInfo,
+    MarkInfo,
+    PinInfo,
+    Point,
+    SchematicData,
+    SheetInfo,
+    SheetPinInfo,
+    SymbolInstance,
+    TextInfo,
+    WireInfo,
+)
+from .wiring import insert_item as _insert_item
 
 # Default schematic grid: 1.27 mm (50 mil). KiCad requires exact coordinate
 # matches for connections, and standard library pins sit on this grid.
@@ -39,8 +56,6 @@ _HEADER_TAGS = frozenset({
     "version", "generator", "generator_version", "uuid", "paper", "title_block",
     "lib_symbols",
 })
-# Top-level nodes that follow all drawable items.
-_TRAILER_TAGS = ("sheet_instances", "symbol_instances", "embedded_fonts")
 
 
 def _new_uuid() -> str:
@@ -62,43 +77,6 @@ def _item_position(item: dict, what: str, snap: bool) -> tuple[float, float]:
     return (
         _snap(validate.field(item, "x", what), snap, f"{what} x"),
         _snap(validate.field(item, "y", what), snap, f"{what} y"),
-    )
-
-
-def _get_schematic_uuid(root: SexpList) -> str:
-    """Get the root UUID of the schematic."""
-    uuid_node = root.find("uuid")
-    if uuid_node and len(uuid_node.children) >= 2:
-        return str(uuid_node.children[1])
-    return ""
-
-
-def _get_project_name(file_path: str) -> str:
-    """Derive the project name from the schematic file path."""
-    return Path(file_path).stem
-
-
-def _insert_item(root: SexpList, node: SexpList) -> None:
-    """Insert a drawable item before the trailing instance blocks, or at the end."""
-    for i, child in enumerate(root.children):
-        if isinstance(child, SexpList) and child.tag in _TRAILER_TAGS:
-            root.children.insert(i, node)
-            return
-    root.children.append(node)
-
-
-# Kept for callers that used the old name.
-_insert_before_symbol_instances = _insert_item
-
-
-def _make_instances_block(
-    project_name: str, schematic_uuid: str, reference: str, unit: int = 1
-) -> str:
-    """Build the (instances ...) S-expression that KiCad 8 requires on symbols."""
-    return (
-        f'(instances (project "{esc(project_name)}" '
-        f'(path "/{esc(schematic_uuid)}" '
-        f'(reference "{esc(reference)}") (unit {unit}))))'
     )
 
 
@@ -160,16 +138,23 @@ def _symbol_mirror(sym: SexpList) -> str | None:
     return None
 
 
-def _symbol_reference(sym: SexpList) -> str:
-    for prop in sym.find_all("property"):
-        if len(prop.children) >= 3 and str(prop.children[1]) == "Reference":
-            return str(prop.children[2])
-    return ""
+def _property_value(node: SexpList, name: str) -> str:
+    prop = _lib_property(node, name)
+    return str(prop.children[2]) if prop is not None else ""
 
 
 def _symbol_lib_id(sym: SexpList) -> str:
     node = sym.find("lib_id")
     return str(node.children[1]) if node and len(node.children) >= 2 else ""
+
+
+def _symbol_lib_key(sym: SexpList) -> str:
+    """Name of the symbol's definition in lib_symbols.
+
+    KiCad adds a (lib_name ...) when the design holds several versions of one
+    library symbol; the definition is then stored under that name.
+    """
+    return str(sym.find_value("lib_name") or _symbol_lib_id(sym))
 
 
 def _split_lib_id(lib_id: str) -> tuple[str, str]:
@@ -187,63 +172,111 @@ def _symbol_name(lib_id: str) -> str:
 # ── Reading ─────────────────────────────────────────────────────────────────
 
 
+_TITLE_FIELDS = ("title", "date", "rev", "company")
+
+
+def _is_set(node: SexpList, tag: str, default: bool) -> bool:
+    child = node.find(tag)
+    if child is None:
+        return default
+    return len(child.children) < 2 or str(child.children[1]) == "yes"
+
+
+def _point(node: SexpList | None) -> Point:
+    if node is None or len(node.children) < 3:
+        return Point(0.0, 0.0)
+    return Point(float(node.children[1]), float(node.children[2]))
+
+
+def _read_title_block(root: SexpList) -> dict[str, str]:
+    """Title block fields; the numbered comments are keyed "comment1" to "comment9"."""
+    block = root.find("title_block")
+    if block is None:
+        return {}
+    fields = {tag: str(block.find_value(tag)) for tag in _TITLE_FIELDS
+              if block.find_value(tag) is not None}
+    for node in block.find_all("comment"):
+        if len(node.children) >= 3:
+            fields[f"comment{node.children[1]}"] = str(node.children[2])
+    return fields
+
+
+def _read_symbol(sym: SexpList, references: SheetReferences) -> SymbolInstance:
+    x, y, rot = _read_at(sym)
+    refs = references.all_references(sym)
+    return SymbolInstance(
+        uuid=node_uuid(sym), lib_id=_symbol_lib_id(sym), reference=refs[0][1],
+        value=_property_value(sym, "Value"), footprint=_property_value(sym, "Footprint"),
+        position=Point(x, y), rotation=rot,
+        pins=[PinInfo(number=str(pin.children[1]), uuid=node_uuid(pin))
+              for pin in sym.find_all("pin") if len(pin.children) >= 2],
+        unit=_symbol_unit(sym), mirror=_symbol_mirror(sym),
+        dnp=_is_set(sym, "dnp", False), in_bom=_is_set(sym, "in_bom", True),
+        on_board=_is_set(sym, "on_board", True),
+        exclude_from_sim=_is_set(sym, "exclude_from_sim", False),
+        references={use.name: ref for use, ref in refs} if len(refs) > 1 else None,
+    )
+
+
+def _read_sheet(sheet: SexpList) -> SheetInfo:
+    instances = sheet.find("instances") or SexpList()
+    return SheetInfo(
+        uuid=node_uuid(sheet), name=sheet_name(sheet), file=sheet_file(sheet),
+        position=_point(sheet.find("at")), size=_point(sheet.find("size")),
+        pins=[SheetPinInfo(node_uuid(pin), str(pin.children[1]), str(pin.children[2]),
+                           _point(pin.find("at")))
+              for pin in sheet.find_all("pin") if len(pin.children) >= 3],
+        pages=[str(path.find_value("page")) for project in instances.find_all("project")
+               for path in project.find_all("path") if path.find("page") is not None],
+    )
+
+
+def _read_lines(root: SexpList, tag: str) -> list[WireInfo]:
+    return [
+        WireInfo(node_uuid(wire), [_point(xy) for xy in (wire.find("pts") or SexpList()).find_all("xy")])
+        for wire in root.find_all(tag)
+    ]
+
+
 def read_schematic(file_path: str) -> SchematicData:
     """Read and parse a .kicad_sch file into structured data."""
     root = _load(file_path)
-    data = SchematicData()
+    references = SheetReferences(file_path, root)
+    data = SchematicData(
+        symbols=[_read_symbol(sym, references) for sym in root.find_all("symbol")],
+        wires=_read_lines(root, "wire"),
+        buses=_read_lines(root, "bus"),
+        junctions=[MarkInfo(node_uuid(n), _point(n.find("at"))) for n in root.find_all("junction")],
+        no_connects=[MarkInfo(node_uuid(n), _point(n.find("at")))
+                     for n in root.find_all("no_connect")],
+        sheets=[_read_sheet(sheet) for sheet in root.find_all("sheet")],
+        paper=str(root.find_value("paper") or ""),
+        title_block=_read_title_block(root),
+    )
 
-    for sym in root.find_all("symbol"):
-        x, y, rot = _read_at(sym)
-
-        uuid_node = sym.find("uuid")
-        sym_uuid = str(uuid_node.children[1]) if uuid_node and len(uuid_node.children) >= 2 else ""
-
-        ref = value = footprint = ""
-        for prop in sym.find_all("property"):
-            if len(prop.children) >= 3:
-                pname = str(prop.children[1])
-                pval = str(prop.children[2])
-                if pname == "Reference":
-                    ref = pval
-                elif pname == "Value":
-                    value = pval
-                elif pname == "Footprint":
-                    footprint = pval
-
-        pins: list[PinInfo] = []
-        for pin in sym.find_all("pin"):
-            if len(pin.children) >= 2:
-                pin_uuid_node = pin.find("uuid")
-                pin_uuid = str(pin_uuid_node.children[1]) if pin_uuid_node and len(pin_uuid_node.children) >= 2 else ""
-                pins.append(PinInfo(number=str(pin.children[1]), uuid=pin_uuid))
-
-        data.symbols.append(SymbolInstance(
-            uuid=sym_uuid, lib_id=_symbol_lib_id(sym), reference=ref, value=value,
-            footprint=footprint, position=Point(x, y), rotation=rot, pins=pins,
-            unit=_symbol_unit(sym), mirror=_symbol_mirror(sym),
-        ))
-
-    for wire in root.find_all("wire"):
-        pts_node = wire.find("pts")
-        points: list[Point] = []
-        if pts_node:
-            for xy_node in pts_node.find_all("xy"):
-                if len(xy_node.children) >= 3:
-                    points.append(Point(float(xy_node.children[1]), float(xy_node.children[2])))
-        uuid_node = wire.find("uuid")
-        wire_uuid = str(uuid_node.children[1]) if uuid_node and len(uuid_node.children) >= 2 else ""
-        data.wires.append(WireInfo(uuid=wire_uuid, points=points))
-
-    for label_tag in ("label", "global_label"):
+    for label_tag in ("label", "global_label", "hierarchical_label"):
         for lbl in root.find_all(label_tag):
             if len(lbl.children) >= 2:
-                name = str(lbl.children[1])
                 x, y, rot = _read_at(lbl)
-                uuid_node = lbl.find("uuid")
-                lbl_uuid = str(uuid_node.children[1]) if uuid_node and len(uuid_node.children) >= 2 else ""
+                shape = lbl.find_value("shape")
                 data.labels.append(LabelInfo(
-                    uuid=lbl_uuid, name=name, position=Point(x, y),
+                    uuid=node_uuid(lbl), name=str(lbl.children[1]), position=Point(x, y),
                     rotation=rot, label_type=label_tag,
+                    shape=None if shape is None else str(shape),
+                ))
+
+    for entry in root.find_all("bus_entry"):
+        start, size = _point(entry.find("at")), _point(entry.find("size"))
+        end = Point(round(start.x + size.x, 4), round(start.y + size.y, 4))
+        data.bus_entries.append(BusEntryInfo(node_uuid(entry), start, end))
+
+    for tag in ("text", "text_box"):
+        for text in root.find_all(tag):
+            if len(text.children) >= 2:
+                x, y, rot = _read_at(text)
+                data.texts.append(TextInfo(
+                    uuid=node_uuid(text), text=str(text.children[1]), position=Point(x, y),
+                    rotation=rot, size=_point(text.find("size")) if tag == "text_box" else None,
                 ))
 
     return data
@@ -298,10 +331,15 @@ def _ensure_lib_symbol(
 
 
 def _missing_symbol_message(lib_id: str, project_dir: Path | None = None) -> str:
-    msg = (
-        f"Symbol {lib_id!r} not found in the schematic or in the KiCad symbol "
-        f"libraries at {library.symbol_dir()}."
-    )
+    searched = f"in the KiCad symbol libraries at {library.symbol_dir()}"
+    if ":" in lib_id:
+        try:
+            lib = libtables.resolve_library("symbol", lib_id.split(":", 1)[0], project_dir)
+        except ValueError:
+            lib = None  # the hint below reports the unreadable table
+        if lib is not None and lib.usable:
+            searched = f"in the {lib.source} library {lib.path}"
+    msg = f"Symbol {lib_id!r} not found in the schematic or {searched}."
     if ":" in lib_id:
         lib_name, name = lib_id.split(":", 1)
         msg += libtables.missing_library_hint("symbol", lib_id, project_dir)
@@ -411,6 +449,8 @@ def _extract_pins_from_subsymbol(sub: SexpList) -> list[dict]:
 
         name_node = pin.find("name")
         pin_name = str(name_node.children[1]) if name_node and len(name_node.children) >= 2 else ""
+        if pin_name == "~":  # KiCad's spelling of "no name"
+            pin_name = ""
 
         pins.append({
             "pin_number": pin_number,
@@ -443,6 +483,24 @@ def _symbol_offset(
     elif mirror == "y":
         x = -x
     return x, y
+
+
+def _turn_offset(
+    dx: float, dy: float, old: tuple[float, str | None], new: tuple[float, str | None]
+) -> tuple[float, float]:
+    """Move an offset from a symbol's origin along when the symbol is turned.
+
+    old and new are (rotation, mirror). Text angles and justification stay as
+    they are in the file: KiCad stores them for the unrotated symbol.
+    """
+    rotation, mirror = old
+    if mirror == "x":
+        dy = -dy
+    elif mirror == "y":
+        dx = -dx
+    # _symbol_offset takes y pointing up, offsets have it pointing down
+    dx, dy = _symbol_offset(dx, -dy, -rotation)
+    return _symbol_offset(dx, -dy, *new)
 
 
 def _transform_pin_to_schematic(
@@ -481,19 +539,18 @@ def _build_symbol_node(
     lib_sym: SexpList,
     lib_id: str,
     reference: str,
-    value: str,
+    value: str | None,
     footprint: str | None,
     x: float,
     y: float,
     rotation: float,
     unit: int,
-    project: str,
 ) -> SexpList:
     """Build a placed-symbol node from its lib_symbols definition.
 
     Field positions and visibility come from the library definition
     (transformed like the pins), and a (pin ...) entry is created for every
-    pin of the chosen unit.
+    pin of the chosen unit. The caller adds the (instances ...) block.
     """
     sym_uuid = _new_uuid()
     field_values = {
@@ -542,9 +599,6 @@ def _build_symbol_node(
                 seen.add(num)
                 node.append(parse(f'(pin "{esc(num)}" (uuid "{_new_uuid()}"))'))
 
-    node.append(parse(
-        _make_instances_block(project, _get_schematic_uuid(root), reference, unit)
-    ))
     return node
 
 
@@ -556,7 +610,123 @@ def _check_unit(lib_sym: SexpList, lib_id: str, unit: int) -> None:
         )
 
 
+@dataclass(frozen=True)
+class _PlacedPin:
+    """A symbol or sheet pin where a wire can connect."""
+
+    point: wiring.Key
+    owner: SexpList  # the symbol or sheet
+    number: str  # a sheet pin's name
+
+
+def _symbol_pins(root: SexpList, sym: SexpList) -> list[_PlacedPin]:
+    x, y, rotation = _read_at(sym)
+    mirror = _symbol_mirror(sym)
+    return [
+        _PlacedPin(
+            wiring.key(*_transform_pin_to_schematic(x, y, rotation, p["x"], p["y"], mirror)),
+            sym, p["pin_number"],
+        )
+        for p in _get_lib_symbol_pins(
+            root, _symbol_lib_key(sym), _symbol_unit(sym), _symbol_body_style(sym))
+    ]
+
+
+def _sheet_pins(sheet: SexpList) -> list[_PlacedPin]:
+    return [
+        _PlacedPin(wiring.key(*_read_at(pin)[:2]), sheet, str(pin.children[1]))
+        for pin in sheet.find_all("pin") if len(pin.children) >= 2
+    ]
+
+
+def _all_pins(root: SexpList) -> list[_PlacedPin]:
+    pins = [p for sym in root.find_all("symbol") for p in _symbol_pins(root, sym)]
+    return pins + [p for sheet in root.find_all("sheet") for p in _sheet_pins(sheet)]
+
+
+def _open_wiring(root: SexpList, pins: list[_PlacedPin] | None = None) -> wiring.Wiring:
+    owners: dict[wiring.Key, set[int]] = {}
+    for pin in _all_pins(root) if pins is None else pins:
+        owners.setdefault(pin.point, set()).add(id(pin.owner))
+    return wiring.Wiring(root, owners)
+
+
+def _wiring_report(wires: wiring.Wiring, ends: Iterable[wiring.Key] = ()) -> dict:
+    """What an edit did to the wires, leaving out whatever is empty."""
+    report = {
+        "junctions_added": wires.junctions_added,
+        "junctions_removed": wires.junctions_removed,
+        "open_ends": wires.open_ends(ends),
+    }
+    return {name: [wiring.position(p) for p in points] for name, points in report.items() if points}
+
+
+def _connect_symbols(root: SexpList, nodes: list[SexpList]) -> dict:
+    """Connect new symbols to the wires their pins lie on."""
+    pins = _all_pins(root)
+    added = {id(node) for node in nodes}
+    wires = _open_wiring(root, pins)
+    wires.connect(p.point for p in pins if id(p.owner) in added)
+    return _wiring_report(wires)
+
+
+def _add_symbol(
+    root: SexpList, references: SheetReferences, lib_id: str, reference: str,
+    value: str | None, footprint: str | None, x: float, y: float,
+    rotation: float = 0, unit: int = 1,
+) -> SexpList:
+    """Build a symbol, give it its references and insert it."""
+    rotation = validate.right_angle(rotation)
+    lib_sym = _ensure_lib_symbol(root, lib_id, references.folder)
+    _check_unit(lib_sym, lib_id, unit)
+    node = _build_symbol_node(
+        root, lib_sym, lib_id, reference, value, footprint, x, y, rotation, unit,
+    )
+    references.assign(node, reference)
+    _insert_item(root, node)
+    return node
+
+
+def _reused_references(references: SheetReferences, nodes: list[SexpList]) -> dict:
+    """{"references": {uuid: {sheet: reference}}} if the sheet is used more than once."""
+    if len(references.uses[0]) < 2:
+        return {}
+    return {"references": {
+        node_uuid(n): {use.name: ref for use, ref in references.all_references(n)} for n in nodes
+    }}
+
+
 @edits(SCHEMATIC, create=True)
+def place_symbols(file_path: str, symbols: list[dict]) -> dict:
+    """Place component symbols in a single file read/write cycle.
+
+    Each dict needs lib_id, reference, x and y, and can have value (default:
+    the library's), footprint, rotation and unit. Pins that land on a wire are
+    connected to it.
+
+    Returns {uuids}, plus "references" for a sheet that is used more than once
+    and "junctions_added". Raises ValueError, without placing anything, if a
+    symbol can't be found, a unit doesn't exist, or a reference and unit are
+    already placed anywhere in the design.
+    """
+    root = _load_or_create(file_path)
+    references = SheetReferences(file_path, root)
+    nodes: list[SexpList] = []
+    for i, item in enumerate(symbols):
+        what = f"symbols[{i}]"
+        lib_id = validate.field(item, "lib_id", what)
+        _split_lib_id(lib_id)
+        nodes.append(_add_symbol(
+            root, references, lib_id, validate.field(item, "reference", what),
+            item.get("value"), item.get("footprint"), *_item_position(item, what, True),
+            item.get("rotation", 0), item.get("unit", 1),
+        ))
+    report = _connect_symbols(root, nodes)
+    write_file(file_path, root)
+    return {"uuids": [node_uuid(n) for n in nodes],
+            **_reused_references(references, nodes), **report}
+
+
 def place_symbol(
     file_path: str,
     lib_id: str,
@@ -568,71 +738,111 @@ def place_symbol(
     rotation: float = 0,
     unit: int = 1,
 ) -> str:
-    """Place a component symbol in the schematic. Returns the UUID.
+    """Place one component symbol, see place_symbols. Returns the UUID."""
+    return place_symbols(file_path, [{
+        "lib_id": lib_id, "reference": reference, "value": value, "footprint": footprint,
+        "x": x, "y": y, "rotation": rotation, "unit": unit,
+    }])["uuids"][0]
 
-    Raises ValueError if the symbol can't be found, the unit doesn't exist,
-    or the same reference and unit are already placed.
-    """
-    _split_lib_id(lib_id)
-    rotation = validate.right_angle(rotation)
-    x = _snap(x, True, "x")
-    y = _snap(y, True, "y")
 
-    root = _load_or_create(file_path)
-    lib_sym = _ensure_lib_symbol(root, lib_id, Path(file_path).parent)
-    _check_unit(lib_sym, lib_id, unit)
-
-    if "?" not in reference:
-        for existing in _find_symbol_instances(root, reference):
-            if _symbol_unit(existing) == unit:
-                raise ValueError(
-                    f"Reference {reference!r} unit {unit} is already placed in the schematic."
-                )
-
-    sym_node = _build_symbol_node(
-        root, lib_sym, lib_id, reference, value, footprint, x, y, rotation, unit,
-        _get_project_name(file_path),
-    )
-    _insert_item(root, sym_node)
-
-    write_file(file_path, root)
-    return str(sym_node.find("uuid").children[1])
+def _describe_pins(
+    pins: Iterable[_PlacedPin], references: SheetReferences
+) -> list[dict[str, str]]:
+    return [
+        {"sheet": sheet_name(p.owner), "pin": p.number} if p.owner.tag == "sheet"
+        else {"reference": references.reference(p.owner), "pin": p.number}
+        for p in pins
+    ]
 
 
 @edits(SCHEMATIC)
-def add_wire(file_path: str, points: list[tuple[float, float]], snap: bool = True) -> str:
-    """Add a wire to the schematic. Returns the UUID of the last segment.
+def add_wires(
+    file_path: str, wires: list[list[tuple[float, float]]], snap: bool = True
+) -> dict:
+    """Draw wires, each a list of (x, y) points, in one file read/write cycle.
 
-    KiCad wires are always 2-point segments, so a multi-point path is split
-    into consecutive 2-point wires. Zero-length segments are rejected.
+    Wires connect like in KiCad's editor: where an end meets the middle of
+    another wire, or a wire runs over a pin, the wire is split there and a
+    junction dot added if three or more things meet. Wires that only cross stay
+    unconnected.
+
+    Returns {wires: [uuids of the segments of each wire], pins: every pin that
+    lies on the wires}, plus "junctions_added" and "open_ends" (wire ends that
+    touch nothing) if there are any.
     """
-    points = [
-        (_snap(x, snap), _snap(y, snap))
-        for x, y in validate.points(points, 2, "A wire", validate.SCHEMATIC_LIMIT_MM)
-    ]
+    paths: list[list[wiring.Key]] = []
+    for path in wires:
+        points = [
+            wiring.key(_snap(x, snap), _snap(y, snap))
+            for x, y in validate.points(path, 2, "A wire", validate.SCHEMATIC_LIMIT_MM)
+        ]
+        points = [p for i, p in enumerate(points) if i == 0 or p != points[i - 1]]
+        if len(points) < 2:
+            raise ValueError("All wire segments were zero-length.")
+        paths.append(points)
 
     root = _load(file_path)
-
-    last_uuid = ""
-    for i in range(len(points) - 1):
-        x1, y1 = points[i]
-        x2, y2 = points[i + 1]
-        if x1 == x2 and y1 == y2:
-            continue  # skip zero-length segments
-
-        wire_uuid = _new_uuid()
-        last_uuid = wire_uuid
-        wire_sexp = (
-            f'(wire (pts (xy {x1} {y1}) (xy {x2} {y2})) '
-            f'(stroke (width 0) (type default)) (uuid "{wire_uuid}"))'
-        )
-        _insert_item(root, parse(wire_sexp))
-
-    if not last_uuid:
-        raise ValueError("All wire segments were zero-length.")
-
+    pins = _all_pins(root)
+    drawing = _open_wiring(root, pins)
+    lines = [list(zip(path, path[1:])) for path in paths]
+    nodes = [[drawing.add_wire(a, b) for a, b in line] for line in lines]
+    touched = drawing.touched_by(segment for line in lines for segment in line)
+    drawing.connect(touched)
     write_file(file_path, root)
-    return last_uuid
+
+    on_wire = set(touched)
+    reached = [p for p in pins if p.point in on_wire]
+    return {
+        "wires": [
+            list(dict.fromkeys(u for node in line for u in drawing.surviving(node)))
+            for line in nodes
+        ],
+        "pins": _describe_pins(reached, SheetReferences(file_path, root)) if reached else [],
+        **_wiring_report(drawing, [end for path in paths for end in (path[0], path[-1])]),
+    }
+
+
+def add_wire(file_path: str, points: list[tuple[float, float]], snap: bool = True) -> str:
+    """Draw one wire, see add_wires. Returns the UUID of the last segment."""
+    return add_wires(file_path, [points], snap)["wires"][0][-1]
+
+
+@edits(SCHEMATIC)
+def add_junction(file_path: str, x: float, y: float, snap: bool = True) -> dict:
+    """Connect all wires that meet or cross at a point, with a junction dot.
+
+    Returns {uuid, created}; created is False if there already was a junction.
+    Raises ValueError if fewer than two wires or pins are there.
+    """
+    point = wiring.key(_snap(x, snap, "x"), _snap(y, snap, "y"))
+    root = _load(file_path)
+    wires = _open_wiring(root)
+    if wires.things_at(point) < 2:
+        where = wiring.position(point)
+        raise ValueError(
+            f"Nothing to connect at ({where['x']}, {where['y']}): a junction needs at least "
+            "two wires or pins there."
+        )
+    created = point not in wires.junctions
+    wires.join(point)
+    write_file(file_path, root)
+    return {"uuid": node_uuid(wires.junctions[point]), "created": created}
+
+
+@edits(SCHEMATIC)
+def add_missing_junctions(file_path: str) -> dict:
+    """Connect every wire end or pin that lies on the middle of a wire.
+
+    Repairs files in which wires were drawn without junctions: KiCad treats
+    those as unconnected. Returns {junctions_added: [{x, y}], wires_split}.
+    """
+    root = _load(file_path)
+    wires = _open_wiring(root)
+    wires.connect(sorted(wires.connection_points()))
+    if wires.junctions_added or wires.split_count:
+        write_file(file_path, root)
+    return {"junctions_added": [wiring.position(p) for p in wires.junctions_added],
+            "wires_split": wires.split_count}
 
 
 def _label_justify(rotation: int) -> str:
@@ -693,32 +903,39 @@ def add_global_label(
     return lbl_uuid
 
 
-def _add_power_symbol_to_root(
-    root: SexpList, project: str, name: str, x: float, y: float, rotation: float,
-    project_dir: Path | None = None,
-) -> str:
-    rotation = validate.right_angle(rotation)
-    power_lib_id = f"power:{name}"
-    lib_sym = _ensure_lib_symbol(root, power_lib_id, project_dir)
-    node = _build_symbol_node(
-        root, lib_sym, power_lib_id, "#PWR?", name, "", x, y, rotation, 1, project,
-    )
-    _insert_item(root, node)
-    return str(node.find("uuid").children[1])
-
-
 @edits(SCHEMATIC)
+def add_power_symbols_batch(
+    file_path: str,
+    symbols: list[dict],
+    snap: bool = True,
+) -> list[str]:
+    """Add multiple power symbols in a single file read/write cycle.
+
+    Each dict should have: name (str), x (float), y (float),
+    and optionally rotation (float, default 0). Pins that land on a wire are
+    connected to it. Returns list of UUIDs.
+    """
+    root = _load(file_path)
+    references = SheetReferences(file_path, root)
+    nodes: list[SexpList] = []
+    for i, sym in enumerate(symbols):
+        name = validate.field(sym, "name", f"symbols[{i}]")
+        nodes.append(_add_symbol(
+            root, references, f"power:{name}", "#PWR?", name, "",
+            *_item_position(sym, f"symbols[{i}]", snap), sym.get("rotation", 0),
+        ))
+    _connect_symbols(root, nodes)
+    write_file(file_path, root)
+    return [node_uuid(n) for n in nodes]
+
+
 def add_power_symbol(
     file_path: str, name: str, x: float, y: float, rotation: float = 0, snap: bool = True
 ) -> str:
     """Add a power port symbol (GND, +3V3, +5V, etc.) to the schematic. Returns the UUID."""
-    root = _load(file_path)
-    sym_uuid = _add_power_symbol_to_root(
-        root, _get_project_name(file_path), name, _snap(x, snap, "x"), _snap(y, snap, "y"), rotation,
-        Path(file_path).parent,
-    )
-    write_file(file_path, root)
-    return sym_uuid
+    return add_power_symbols_batch(
+        file_path, [{"name": name, "x": x, "y": y, "rotation": rotation}], snap
+    )[0]
 
 
 def _no_connect_node(x: float, y: float) -> SexpList:
@@ -775,28 +992,56 @@ def _select_unit(matches: list[SexpList], reference: str, unit: int | None) -> S
 
 
 @edits(SCHEMATIC)
-def move_symbol(
+def relocate_symbol(
     file_path: str,
     reference: str,
     x: float,
     y: float,
     rotation: float | None = None,
     unit: int | None = None,
-) -> bool:
-    """Move an existing schematic symbol to a new position. Returns True if found.
+) -> dict:
+    """Move and optionally rotate a placed symbol; its fields move and turn with it.
 
-    The symbol's fields (Reference, Value, ...) move with it. For multi-unit
-    parts, `unit` selects which placed unit to move.
+    Wires stay where they are. Pins that land on a wire are connected to it.
+    For multi-unit parts, `unit` selects which placed unit to move.
+
+    Returns {moved}, plus "disconnected_pins" (pins that were attached to
+    something at the old position, given as {pin, x, y}), "junctions_added",
+    "junctions_removed" and "open_ends" if there are any.
     """
     x = _snap(x, True, "x")
     y = _snap(y, True, "y")
     root = _load(file_path)
 
-    matches = _find_symbol_instances(root, reference)
+    matches = SheetReferences(file_path, root).find(reference)
     if not matches:
-        return False
+        return {"moved": False}
     sym = _select_unit(matches, reference, unit)
 
+    pins = _all_pins(root)
+    others = {p.point for p in pins if p.owner is not sym}
+    before = _open_wiring(root, pins)
+    attached = [p for p in pins if p.owner is sym
+                and (before.things_at(p.point, pins=False) or p.point in others)]
+
+    _place_at(sym, x, y, rotation)
+
+    moved_pins = _symbol_pins(root, sym)
+    now = {(p.number, p.point) for p in moved_pins}
+    left = [p for p in attached if (p.number, p.point) not in now]
+    wires = _open_wiring(root)
+    wires.tidy(p.point for p in left)
+    wires.connect(p.point for p in moved_pins)
+    write_file(file_path, root)
+
+    result: dict = {"moved": True}
+    if left:
+        result["disconnected_pins"] = [{"pin": p.number, **wiring.position(p.point)} for p in left]
+    return {**result, **_wiring_report(wires, [p.point for p in left])}
+
+
+def _place_at(sym: SexpList, x: float, y: float, rotation: float | None) -> None:
+    """Set a symbol's position and rotation and carry its fields along."""
     old_x, old_y, old_rot = _read_at(sym)
     new_rot = old_rot if rotation is None else validate.right_angle(rotation)
     at_node = sym.find("at")
@@ -805,16 +1050,27 @@ def move_symbol(
     else:
         at_node.children = ["at", x, y, new_rot]
 
-    # Schematic field positions are absolute, so carry them along.
-    dx, dy = x - old_x, y - old_y
+    # Field positions in the file are absolute
+    mirror = _symbol_mirror(sym)
     for prop in sym.find_all("property"):
         prop_at = prop.find("at")
         if prop_at is not None and len(prop_at.children) >= 3:
-            prop_at.children[1] = round(float(prop_at.children[1]) + dx, 4)
-            prop_at.children[2] = round(float(prop_at.children[2]) + dy, 4)
+            dx, dy = float(prop_at.children[1]) - old_x, float(prop_at.children[2]) - old_y
+            if new_rot != old_rot:
+                dx, dy = _turn_offset(dx, dy, (old_rot, mirror), (new_rot, mirror))
+            prop_at.children[1:3] = [round(x + dx, 4), round(y + dy, 4)]
 
-    write_file(file_path, root)
-    return True
+
+def move_symbol(
+    file_path: str,
+    reference: str,
+    x: float,
+    y: float,
+    rotation: float | None = None,
+    unit: int | None = None,
+) -> bool:
+    """Move a placed symbol, see relocate_symbol. Returns True if found."""
+    return relocate_symbol(file_path, reference, x, y, rotation, unit)["moved"]
 
 
 @edits(SCHEMATIC, create=True)
@@ -920,23 +1176,15 @@ def add_lib_symbol(
     return True
 
 
-def _find_symbol_instances(root: SexpList, reference: str) -> list[SexpList]:
-    """Find all symbol instances matching a reference designator."""
-    return [sym for sym in root.find_all("symbol") if _symbol_reference(sym) == reference]
-
-
 def _set_property_on_node(sym: SexpList, property_name: str, value: str) -> str | None:
     """Set or create a property on a symbol/lib_symbol node.
 
     Returns the old value if the property existed, or None if it was created.
-    Updates the (instances ... reference ...) block if changing Reference.
     """
     for prop in sym.find_all("property"):
         if len(prop.children) >= 3 and str(prop.children[1]) == property_name:
             old_value = str(prop.children[2])
             prop.children[2] = QuotedString(value)
-            if property_name == "Reference":
-                _set_instance_reference(sym, value)
             return old_value
 
     # Property doesn't exist: create it with hidden defaults, at the symbol origin
@@ -957,17 +1205,6 @@ def _set_property_on_node(sym: SexpList, property_name: str, value: str) -> str 
     return None
 
 
-def _set_instance_reference(sym: SexpList, reference: str) -> None:
-    instances = sym.find("instances")
-    if instances:
-        for proj in instances.find_all("project"):
-            for path_node in proj.find_all("path"):
-                ref_node = path_node.find("reference")
-                if ref_node and len(ref_node.children) >= 2:
-                    ref_node.children[1] = QuotedString(reference)
-
-
-@edits(SCHEMATIC)
 def set_symbol_property(
     file_path: str, reference: str, property_name: str, value: str, unit: int | None = None
 ) -> dict:
@@ -975,40 +1212,38 @@ def set_symbol_property(
 
     For multi-unit parts, the change applies to every placed unit unless
     `unit` is given (KiCad keeps Value/Footprint in sync across units).
-    Renaming the Reference always applies to all units, so the part isn't
-    split into two designators.
+    Renaming the Reference always applies to all units, on other sheets too, so
+    the part isn't split into two designators. In a sheet that is used more
+    than once only the use with this reference is renamed; every other property
+    is shared by all uses.
 
     Returns {updated: True, old_value, units} or {updated: False, error}.
     """
+    if property_name == "Reference":
+        return rename_reference(file_path, reference, value)
+    return _set_shared_property(file_path, reference, property_name, value, unit)
+
+
+@edits(SCHEMATIC)
+def _set_shared_property(
+    file_path: str, reference: str, property_name: str, value: str, unit: int | None
+) -> dict:
     root = _load(file_path)
-    matches = _find_symbol_instances(root, reference)
-
-    if not matches:
+    targets = SheetReferences(file_path, root).find(reference)
+    if not targets:
         return {"updated": False, "error": f"No symbol with reference {reference!r}"}
-
-    if property_name == "Reference" and value != reference:
-        for sym in root.find_all("symbol"):
-            if _symbol_reference(sym) == value:
-                return {"updated": False, "error": f"Reference {value!r} is already in use"}
-
-    if unit is not None and property_name != "Reference":
+    if unit is not None:
         try:
-            targets = [_select_unit(matches, reference, unit)]
+            targets = [_select_unit(targets, reference, unit)]
         except ValueError as e:
             return {"updated": False, "error": str(e),
-                    "units": sorted(_symbol_unit(m) for m in matches)}
-    else:
-        targets = matches
+                    "units": sorted(_symbol_unit(m) for m in targets)}
 
-    old = None
-    for target in targets:
-        prev = _set_property_on_node(target, property_name, value)
-        if old is None:
-            old = prev
+    previous = [_set_property_on_node(target, property_name, value) for target in targets]
     write_file(file_path, root)
     return {
         "updated": True,
-        "old_value": old,
+        "old_value": next((old for old in previous if old is not None), None),
         "units": sorted(_symbol_unit(t) for t in targets),
     }
 
@@ -1046,30 +1281,10 @@ def list_symbols(file_path: str) -> list[dict]:
             "mirror": s.mirror,
             "unit": s.unit,
             "uuid": s.uuid,
+            **({"references": s.references} if s.references else {}),
         }
         for s in data.symbols
     ]
-
-
-@edits(SCHEMATIC)
-def rename_label(file_path: str, old_name: str, new_name: str) -> dict:
-    """Rename labels matching old_name to new_name, preserving UUIDs.
-
-    Affects both (label ...) and (global_label ...) nodes.
-    Returns {renamed: int} with the count.
-    """
-    root = _load(file_path)
-    count = 0
-
-    for tag in ("label", "global_label"):
-        for lbl in root.find_all(tag):
-            if len(lbl.children) >= 2 and str(lbl.children[1]) == old_name:
-                lbl.children[1] = QuotedString(new_name)
-                count += 1
-
-    if count:
-        write_file(file_path, root)
-    return {"renamed": count}
 
 
 @edits(SCHEMATIC)
@@ -1078,7 +1293,7 @@ def delete_lib_symbol(file_path: str, lib_id: str) -> dict:
     root = _load(file_path)
 
     for sym in root.find_all("symbol"):
-        if _symbol_lib_id(sym) == lib_id:
+        if _symbol_lib_key(sym) == lib_id:
             return {"deleted": False, "reason": "still in use"}
 
     lib_sym = _find_lib_symbol(root, lib_id)
@@ -1098,7 +1313,7 @@ def cleanup_lib_symbols(file_path: str) -> list[str]:
     """
     root = _load(file_path)
 
-    used_lib_ids = {_symbol_lib_id(sym) for sym in root.find_all("symbol")}
+    used_lib_ids = {_symbol_lib_key(sym) for sym in root.find_all("symbol")}
 
     lib_symbols = root.find("lib_symbols")
     if not lib_symbols:
@@ -1136,11 +1351,11 @@ def get_pin_positions(
     root = _load(file_path)
 
     result: list[dict] = []
-    for sym in _find_symbol_instances(root, reference):
+    for sym in SheetReferences(file_path, root).find(reference):
         sym_unit = _symbol_unit(sym)
         if unit is not None and sym_unit != unit:
             continue
-        lib_id = _symbol_lib_id(sym)
+        lib_id = _symbol_lib_key(sym)
         if not lib_id:
             continue
 
@@ -1199,105 +1414,7 @@ def modify_lib_symbol_pin(
     return changed
 
 
-_REF_RE = re.compile(r"^(#?[A-Za-z_]+?)(\d+)$")
-
-
-@edits(SCHEMATIC)
-def annotate(file_path: str) -> dict:
-    """Assign reference designators to unannotated symbols (those with '?' in reference).
-
-    Groups by prefix (R, C, U, ...) and assigns the lowest free numbers.
-    Units of a multi-unit part are packed together the way KiCad does:
-    unannotated symbols with the same lib_id and value share a designator
-    until one of their unit numbers repeats (U?A + U?B -> U1A + U1B).
-
-    Returns dict with {prefix: [assigned_refs]} for all changes made.
-    """
-    root = _load(file_path)
-
-    used_refs: dict[str, set[int]] = {}  # prefix -> set of used numbers
-    unannotated: list[tuple[SexpList, SexpList, str]] = []  # (symbol, ref_prop, prefix)
-
-    for sym in root.find_all("symbol"):
-        for prop in sym.find_all("property"):
-            if len(prop.children) >= 3 and str(prop.children[1]) == "Reference":
-                ref_str = str(prop.children[2])
-                m = _REF_RE.match(ref_str)
-                if m:
-                    used_refs.setdefault(m.group(1), set()).add(int(m.group(2)))
-                elif "?" in ref_str:
-                    prefix = ref_str.replace("?", "")
-                    used_refs.setdefault(prefix, set())
-                    unannotated.append((sym, prop, prefix))
-                break
-
-    if not unannotated:
-        return {"changes": {}}
-
-    # key -> list of [reference, units already taken]
-    open_parts: dict[tuple[str, str, str], list[tuple[str, set[int]]]] = {}
-    changes: dict[str, list[str]] = {}
-
-    for sym, prop, prefix in unannotated:
-        value = ""
-        for p in sym.find_all("property"):
-            if len(p.children) >= 3 and str(p.children[1]) == "Value":
-                value = str(p.children[2])
-        key = (prefix, _symbol_lib_id(sym), value)
-        unit = _symbol_unit(sym)
-
-        new_ref = None
-        for ref, units in open_parts.get(key, []):
-            if unit not in units:
-                units.add(unit)
-                new_ref = ref
-                break
-        if new_ref is None:
-            used = used_refs[prefix]
-            num = 1
-            while num in used:
-                num += 1
-            used.add(num)
-            new_ref = f"{prefix}{num}"
-            open_parts.setdefault(key, []).append((new_ref, {unit}))
-            changes.setdefault(prefix, []).append(new_ref)
-
-        prop.children[2] = QuotedString(new_ref)
-        _set_instance_reference(sym, new_ref)
-
-    write_file(file_path, root)
-    return {"changes": changes}
-
-
 # ── Batch operations ────────────────────────────────────────────────────────
-
-
-@edits(SCHEMATIC)
-def add_power_symbols_batch(
-    file_path: str,
-    symbols: list[dict],
-    snap: bool = True,
-) -> list[str]:
-    """Add multiple power symbols in a single file read/write cycle.
-
-    Each dict should have: name (str), x (float), y (float),
-    and optionally rotation (float, default 0).
-    Returns list of UUIDs.
-    """
-    root = _load(file_path)
-    project = _get_project_name(file_path)
-
-    uuids = [
-        _add_power_symbol_to_root(
-            root, project, validate.field(sym, "name", f"symbols[{i}]"),
-            *_item_position(sym, f"symbols[{i}]", snap), sym.get("rotation", 0),
-            Path(file_path).parent,
-        )
-        for i, sym in enumerate(symbols)
-    ]
-
-    write_file(file_path, root)
-    return uuids
 
 
 @edits(SCHEMATIC)
@@ -1327,40 +1444,62 @@ def add_labels_batch(
 
 
 @edits(SCHEMATIC)
-def delete_many(file_path: str, target_uuids: list[str]) -> list[bool]:
-    """Delete multiple schematic elements by UUID in a single file read/write cycle.
+def delete_items(file_path: str, target_uuids: list[str]) -> dict:
+    """Delete schematic elements by UUID in a single file read/write cycle.
 
-    Returns a list of booleans indicating whether each UUID was found and deleted.
+    Junctions that no longer join three things go too, and the straight wire
+    they had split becomes one segment again. Deleting a junction disconnects
+    what it joined: wires that go straight through become one again.
+
+    Returns {found: [one bool per uuid]}, plus "junctions_removed" and
+    "open_ends" (wire ends left touching nothing) if there are any.
     """
     root = _load(file_path)
-    target_set = set(target_uuids)
-    found: dict[str, bool] = {u: False for u in target_uuids}
+    pins = _all_pins(root)
+    found = dict.fromkeys(target_uuids, False)
+    removed: list[SexpList] = []
 
-    def _search_and_remove(parent: SexpList) -> None:
+    def search(parent: SexpList) -> None:
         for child in list(parent.children):
             if isinstance(child, SexpList):
-                uuid_node = child.find("uuid")
-                if uuid_node and len(uuid_node.children) >= 2:
-                    child_uuid = str(uuid_node.children[1])
-                    if child_uuid in target_set:
-                        parent.remove_child(child)
-                        found[child_uuid] = True
-                        if all(found.values()):
-                            return
-                        continue
-                _search_and_remove(child)
-                if all(found.values()):
-                    return
+                child_uuid = node_uuid(child)
+                if child_uuid and child_uuid in found:
+                    parent.remove_child(child)
+                    removed.append(child)
+                    found[child_uuid] = True
+                else:
+                    search(child)
 
-    _search_and_remove(root)
+    search(root)
+    if not removed:
+        return {"found": [False] * len(target_uuids)}
 
-    if any(found.values()):
-        write_file(file_path, root)
+    gone = {id(node) for node in removed}
+    points = [p.point for p in pins if id(p.owner) in gone]
+    crossings: list[wiring.Key] = []
+    for node in removed:
+        at = wiring.node_key(node.find("at"))
+        if node.tag in ("wire", "bus") and node.find("pts") is not None:
+            points += [wiring.node_key(xy) for xy in node.find("pts").find_all("xy")]
+        elif node.tag == "pin" and at is not None:  # a sheet's
+            points.append(at)
+        elif node.tag == "junction" and at is not None:
+            crossings.append(at)
 
-    return [found[u] for u in target_uuids]
+    wires = _open_wiring(root)
+    for point in crossings:
+        wires.merge_at(point)
+    wires.tidy(points)
+    write_file(file_path, root)
+    return {"found": [found[u] for u in target_uuids],
+            **_wiring_report(wires, points + crossings)}
+
+
+def delete_many(file_path: str, target_uuids: list[str]) -> list[bool]:
+    """Delete elements, see delete_items. Returns whether each UUID was found."""
+    return delete_items(file_path, target_uuids)["found"]
 
 
 def delete_by_uuid(file_path: str, target_uuid: str) -> bool:
     """Delete any schematic element by UUID. Returns True if found and deleted."""
-    results = delete_many(file_path, [target_uuid])
-    return results[0]
+    return delete_many(file_path, [target_uuid])[0]
