@@ -11,11 +11,11 @@ import logging
 import math
 import re
 import uuid
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from . import board_items, guard, library, libtables, validate
+from . import board_items, board_outline, geometry, guard, library, libtables, validate
 from .board_items import (
     at_angle as _at_angle,
     pick_by_uuid,
@@ -526,15 +526,20 @@ def move_footprint(
     fp = pick_footprint(root, reference)
     if fp is None:
         return False
+    _move_node(fp, x, y, rotation)
+    write_file(file_path, root)
+    return True
+
+
+def _move_node(fp: SexpList, x: float, y: float, rotation: float | None = None) -> None:
+    """Put a footprint at a position, and turn it if a rotation is given."""
     at_node = fp.find("at")
     if at_node is None:
         at_node = parse(f"(at {x} {y})")
         fp.children.insert(2, at_node)
     _set_at(at_node, x, y, _at_angle(at_node), keep_zero=False)
     if rotation is not None:
-        _set_footprint_rotation(fp, rotation)
-    write_file(file_path, root)
-    return True
+        _set_footprint_rotation(fp, validate.number(rotation, "rotation"))
 
 
 @edits(BOARD)
@@ -667,7 +672,17 @@ def _zone_layers(root: SexpList, layer: str | Sequence[str]) -> str:
 
 ZONE_FILL_TYPES = ("solid", "hatch")
 # Zone pad connection -> the token KiCad puts in (connect_pads ...)
-ZONE_PAD_CONNECTIONS = {"thermal": "", "solid": "yes ", "none": "no "}
+ZONE_PAD_CONNECTIONS = {
+    "thermal": "", "solid": "yes", "none": "no", "thru_hole_only": "thru_hole_only",
+}
+
+
+def pad_connection_word(pad_connection: str) -> str:
+    if pad_connection not in ZONE_PAD_CONNECTIONS:
+        raise ValueError(
+            f"pad_connection must be one of {tuple(ZONE_PAD_CONNECTIONS)}, not {pad_connection!r}."
+        )
+    return ZONE_PAD_CONNECTIONS[pad_connection]
 
 
 @edits(BOARD)
@@ -686,15 +701,13 @@ def add_zone(
     layer is one copper layer or a list of them; "*.Cu" means all.
     fill_type is "solid" or "hatch" (a 1 mm grid of 1.5 mm openings).
     Where zones overlap, the higher priority fills first. pad_connection is
-    "thermal" (spokes), "solid" (full copper, for high current) or "none".
+    "thermal" (spokes), "solid" (full copper, for high current), "none", or
+    "thru_hole_only" (spokes on through holes, full copper on other pads).
     KiCad computes the actual fill when the board is refilled (B key).
     """
     if fill_type not in ZONE_FILL_TYPES:
         raise ValueError(f"fill_type must be one of {ZONE_FILL_TYPES}, not {fill_type!r}.")
-    if pad_connection not in ZONE_PAD_CONNECTIONS:
-        raise ValueError(
-            f"pad_connection must be one of {tuple(ZONE_PAD_CONNECTIONS)}, not {pad_connection!r}."
-        )
+    connection = pad_connection_word(pad_connection)
     priority = validate.count(priority, "priority", minimum=0)
     clearance = validate.size(clearance, "clearance", allow_zero=True)
     outline_points = validate.points(outline_points, 3, "A zone outline")
@@ -715,7 +728,7 @@ def add_zone(
         f'(zone (net {net_num}) (net_name "{esc(net_name)}") {layers} '
         f'(uuid "{zone_uuid}") (hatch edge 0.5) '
         f'{f"(priority {priority}) " if priority else ""}'
-        f'(connect_pads {ZONE_PAD_CONNECTIONS[pad_connection]}(clearance {clearance})) (min_thickness 0.25) (filled_areas_thickness no) '
+        f'(connect_pads {connection} (clearance {clearance})) (min_thickness 0.25) (filled_areas_thickness no) '
         f'(fill yes{hatch} (thermal_gap 0.5) (thermal_bridge_width 0.5)) '
         f'(polygon (pts {pts_str})))'
     )
@@ -726,28 +739,27 @@ def add_zone(
 
 
 @edits(BOARD, create=True)
-def set_board_outline(file_path: str, outline_points: list[tuple[float, float]]) -> bool:
-    """Set the board outline on Edge.Cuts layer. Returns True on success."""
-    outline_points = validate.points(outline_points, 3, "A board outline")
+def set_board_outline(
+    file_path: str, outline_points: Sequence[Sequence[float]] | None = None,
+    corner_radius: float = 0, circle: Sequence[float] | None = None,
+    cutouts: Sequence[Mapping[str, Any]] = (),
+) -> bool:
+    """Replace everything on Edge.Cuts. Returns True on success.
+
+    The outline is a polygon, with its corners rounded by corner_radius, or a
+    circle (center x, center y, radius). Each cutout is {"points",
+    "corner_radius"} or {"circle"}.
+    """
+    outline = board_outline.make_loop(outline_points, corner_radius, circle, "The board outline")
+    openings = board_outline.make_cutouts(cutouts, outline.points)
     root = _load_or_create(file_path)
-
-    # Remove existing Edge.Cuts geometry
-    for child in list(root.children):
-        if isinstance(child, SexpList) and child.tag in (
-            "gr_line", "gr_rect", "gr_arc", "gr_poly", "gr_circle", "gr_curve",
-        ) and board_items.value(child, "layer") == "Edge.Cuts":
-            root.remove_child(child)
-
-    # Add new outline as line segments
-    for i in range(len(outline_points)):
-        x1, y1 = outline_points[i]
-        x2, y2 = outline_points[(i + 1) % len(outline_points)]
-        line_sexp = (
-            f'(gr_line (start {x1} {y1}) (end {x2} {y2}) '
-            f'(stroke (width 0.05) (type default)) (layer "Edge.Cuts") (uuid "{_new_uuid()}"))'
-        )
-        root.children.append(parse(line_sexp))
-
+    root.children = [
+        child for child in root.children
+        if not (isinstance(child, SexpList) and geometry.shape_name(child)
+                and board_items.value(child, "layer") == "Edge.Cuts")
+    ]
+    for loop in (outline, *openings):
+        root.children += loop.shapes
     write_file(file_path, root)
     return True
 
@@ -796,19 +808,23 @@ def _next_reference(root: SexpList, prefix: str) -> str:
     return f"{prefix}{n}"
 
 
-def _library_mounting_hole(drill_size: float, pad_size: float | None) -> SexpList | None:
-    """Find a plated MountingHole library footprint with this drill (and pad) size."""
+def _library_mounting_hole(
+    drill_size: float, pad_size: float | None, plated: bool = True
+) -> SexpList | None:
+    """Find a MountingHole library footprint with this drill (and pad) size."""
     lib_dir = library.footprint_dir() / "MountingHole.pretty"
     if not lib_dir.exists():
         return None
     # Shortest name first: prefer the plain "..._M3_Pad" over "..._M3_DIN965_Pad"
-    matches = lib_dir.glob(f"MountingHole_{drill_size:g}mm_M*_Pad.kicad_mod")
+    stem = f"MountingHole_{drill_size:g}mm"
+    patterns = (f"{stem}_M*_Pad.kicad_mod",) if plated else (f"{stem}.kicad_mod", f"{stem}_M*.kicad_mod")
+    matches = [path for pattern in patterns for path in lib_dir.glob(pattern)]
     for path in sorted(matches, key=lambda p: (len(p.stem), p.stem)):
         fp = _load_footprint_from_disk(f"MountingHole:{path.stem}")
         if fp is None:
             continue
         pads = fp.find_all("pad")
-        if len(pads) != 1:
+        if len(pads) != 1 or str(pads[0].children[2]) != ("thru_hole" if plated else "np_thru_hole"):
             continue
         size, drill = pads[0].find("size"), pads[0].find("drill")
         if not size or not drill:
@@ -823,26 +839,37 @@ def _library_mounting_hole(drill_size: float, pad_size: float | None) -> SexpLis
 
 @edits(BOARD)
 def add_mounting_hole(
-    file_path: str, x: float, y: float, drill_size: float = 3.2, pad_size: float | None = None
+    file_path: str, x: float, y: float, drill_size: float = 3.2, pad_size: float | None = None,
+    plated: bool = True,
 ) -> str:
-    """Add a plated mounting hole footprint with the next free H reference. Returns the UUID.
+    """Add a mounting hole footprint with the next free H reference. Returns the UUID.
 
     Uses the matching KiCad MountingHole library footprint when one exists
     (e.g. MountingHole_3.2mm_M3_Pad for a 3.2 mm drill); otherwise builds
-    one with the requested pad size (default: twice the drill).
+    one with the requested pad size (default: twice the drill). A hole that
+    isn't plated has no copper, so it takes no pad size.
     """
     validate.size(drill_size, "drill_size")
+    if not plated and pad_size is not None:
+        raise ValueError("A hole that isn't plated has no pad; leave pad_size out.")
     if pad_size is not None:
         validate.drilled(pad_size, drill_size, "pad_size", "drill_size")
     root = _load(file_path)
     ref = _next_reference(root, "H")
 
-    fp_node = _library_mounting_hole(drill_size, pad_size)
+    fp_node = _library_mounting_hole(drill_size, pad_size, plated)
     if fp_node is not None:
         footprint_lib = str(fp_node.children[1])
     else:
         pad = pad_size if pad_size is not None else round(drill_size * 2, 4)
-        footprint_lib = f"MountingHole_{drill_size:g}mm_Pad_D{pad:g}mm"
+        footprint_lib = f"MountingHole_{drill_size:g}mm" + (f"_Pad_D{pad:g}mm" if plated else "")
+        hole = (
+            f'(pad "1" thru_hole circle (at 0 0) (size {pad} {pad}) (drill {drill_size}) '
+            f'(layers "*.Cu" "*.Mask") (remove_unused_layers no) (uuid "{_new_uuid()}"))'
+            if plated else
+            f'(pad "" np_thru_hole circle (at 0 0) (size {drill_size} {drill_size}) '
+            f'(drill {drill_size}) (layers "*.Cu" "*.Mask") (uuid "{_new_uuid()}"))'
+        )
         courtyard = round(pad / 2 + 0.25, 4)
         fp_node = parse(
             f'(footprint "{footprint_lib}" (layer "F.Cu") '
@@ -853,8 +880,7 @@ def add_mounting_hole(
             f'(attr exclude_from_pos_files exclude_from_bom) '
             f'(fp_circle (center 0 0) (end {courtyard} 0) (stroke (width 0.05) (type solid)) '
             f'(fill none) (layer "F.CrtYd") (uuid "{_new_uuid()}")) '
-            f'(pad "1" thru_hole circle (at 0 0) (size {pad} {pad}) (drill {drill_size}) '
-            f'(layers "*.Cu" "*.Mask") (remove_unused_layers no) (uuid "{_new_uuid()}")))'
+            f'{hole})'
         )
 
     fp_uuid = _place_footprint_in_root(

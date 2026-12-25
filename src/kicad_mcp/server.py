@@ -15,8 +15,9 @@ from pathlib import Path
 from mcp.server.fastmcp import Image
 
 from . import (
-    autowire, board_read, board_repair, bom, checks, cli, fab, jlcpcb, libinfo, library,
-    libtables, netlist, netquery, newproject, pcb, project, render, routing, schematic, sheet_items, sheets, sync,
+    autowire, board_edit, board_queries, board_read, board_repair, bom, checks, cli, fab, jlcpcb,
+    libinfo, library, libtables, netlist, netquery, newproject, pcb, project, render, routing,
+    schematic, sheet_items, sheets, sync,
 )
 from .threaded_mcp import ThreadedFastMCP
 
@@ -1330,10 +1331,12 @@ def pcb_add_zone(
         priority: Whole number >= 0; higher fills first where zones overlap
             (default 0).
         pad_connection: "thermal" (default), "solid" for high-current pads,
-            or "none".
+            "none", or "thru_hole_only" (thermal on through holes, solid on
+            other pads).
         clearance: Zone clearance in mm (default 0.5).
 
-    Returns the UUID of the zone.
+    Returns the UUID of the zone. pcb_update_zone changes its other settings;
+    pcb_add_keepout adds an area without copper.
     """
     uuid = pcb.add_zone(file_path, net_name, layer, outline_points, fill_type,
                         priority, pad_connection, clearance)
@@ -1341,18 +1344,48 @@ def pcb_add_zone(
 
 
 @mcp.tool()
-def pcb_set_board_outline(file_path: str, outline_points: list[list[float]]) -> dict:
-    """Set the board outline on the Edge.Cuts layer.
+def pcb_set_board_outline(
+    file_path: str,
+    outline_points: list[list[float]] | None = None,
+    corner_radius: float = 0,
+    circle: list[float] | None = None,
+    cutouts: list[dict] | None = None,
+) -> dict:
+    """Set the board outline, replacing everything drawn on Edge.Cuts, cutouts included.
 
     Args:
         file_path: Path to the .kicad_pcb file (created if it doesn't exist).
         outline_points: List of at least 3 [x, y] pairs in mm defining the board
             boundary. It is closed automatically.
+        corner_radius: Radius in mm to round every corner with (default 0, sharp).
+            Fails if an edge is too short for it.
+        circle: [center x, center y, radius] in mm for a round board, instead of
+            outline_points.
+        cutouts: Openings inside the board, each {"points": [[x, y], ...],
+            "corner_radius": r} (radius optional) or {"circle": [x, y, r]}. They
+            must be entirely inside the outline and not overlap.
 
-    Returns whether the outline was set successfully.
+    Returns whether the outline was set successfully. To add openings later
+    without replacing the outline, use pcb_add_board_cutouts.
     """
-    ok = pcb.set_board_outline(file_path, outline_points)
+    ok = pcb.set_board_outline(file_path, outline_points, corner_radius, circle, cutouts or ())
     return {"success": ok}
+
+
+@mcp.tool()
+def pcb_add_board_cutouts(file_path: str, cutouts: list[dict]) -> dict:
+    """Add openings inside the existing board outline (slots, windows, large holes).
+
+    Args:
+        file_path: Path to the .kicad_pcb file.
+        cutouts: Each {"points": [[x, y], ...], "corner_radius": r} (radius
+            optional) or {"circle": [center x, center y, radius]}, in mm.
+
+    Fails without changing anything if one isn't entirely inside the outline or
+    overlaps another. Returns the UUIDs of the shapes of each cutout, which
+    pcb_delete_graphics can remove.
+    """
+    return {"uuids": board_edit.add_board_cutouts(file_path, cutouts)}
 
 
 @mcp.tool()
@@ -1376,12 +1409,14 @@ def pcb_assign_net_to_pad(
 
 @mcp.tool()
 def pcb_add_mounting_hole(
-    file_path: str, x: float, y: float, drill_size: float = 3.2, pad_size: float | None = None
+    file_path: str, x: float, y: float, drill_size: float = 3.2, pad_size: float | None = None,
+    plated: bool = True,
 ) -> dict:
-    """Add a plated mounting hole footprint (references H1, H2, ...).
+    """Add a mounting hole footprint (references H1, H2, ...).
 
     Uses KiCad's MountingHole library footprint when one matches (a 3.2 mm
-    drill gives MountingHole_3.2mm_M3_Pad), otherwise generates one.
+    drill gives MountingHole_3.2mm_M3_Pad, or MountingHole_3.2mm_M3 if it isn't
+    plated), otherwise generates one.
 
     Args:
         file_path: Path to the .kicad_pcb file.
@@ -1389,11 +1424,13 @@ def pcb_add_mounting_hole(
         y: Y position in mm.
         drill_size: Drill diameter in mm (default 3.2).
         pad_size: Pad diameter in mm, larger than the drill (default: the library
-            footprint's, or 2x drill).
+            footprint's, or 2x drill). Only for a plated hole.
+        plated: True (default) for a hole with copper around it, which can be
+            given a net; False for a bare hole (NPTH).
 
     Returns the UUID of the mounting hole.
     """
-    uuid = pcb.add_mounting_hole(file_path, x, y, drill_size, pad_size)
+    uuid = pcb.add_mounting_hole(file_path, x, y, drill_size, pad_size, plated)
     return {"uuid": uuid}
 
 
@@ -1891,6 +1928,378 @@ def pcb_delete_vias(file_path: str, uuids: list[str]) -> dict:
     Returns list of booleans indicating which were found and deleted.
     """
     results = pcb.delete_elements_batch(file_path, uuids, element_type="via")
+    return {"results": results, "deleted_count": sum(results)}
+
+
+@mcp.tool()
+def pcb_get_footprint(file_path: str, reference: str) -> dict:
+    """Get one footprint in detail, with sizes measured by KiCad.
+
+    Args:
+        file_path: Path to the .kicad_pcb file.
+        reference: Reference designator, or the UUID if several share it.
+
+    Returns what pcb_read gives for a footprint (pads have "absolute_position" on
+    the board) plus "bounding_box" and "bounding_box_with_text" as
+    [left, top, right, bottom], and "courtyards": side, bounding box, area (mm2)
+    and corner points. Positions are in mm. Requires pcbnew (KiCad 8).
+    """
+    return board_queries.footprint_details(file_path, reference)
+
+
+@mcp.tool()
+def pcb_get_net(file_path: str, net: str) -> dict:
+    """Get a net's pads and copper, and which pads are still unconnected.
+
+    Args:
+        file_path: Path to the .kicad_pcb file.
+        net: Exact net name, as listed by pcb_list_nets.
+
+    Returns net_class, pads ("R1.2" with position and copper layers), numbers of
+    traces and vias, the traces' length in mm (total, by layer, by width; vias
+    add nothing), zones, connected (true when all pads are joined), pad_groups
+    (the pads as joined by copper; more than one group means connections are
+    missing between them) and loose_tracks (pieces of track or via that reach no
+    pad). Filled zones count as copper, unfilled ones don't: there is a "note" if
+    that matters. Requires pcbnew (KiCad 8).
+    """
+    return board_queries.net_details(file_path, net)
+
+
+@mcp.tool()
+def pcb_get_statistics(file_path: str) -> dict:
+    """Get a summary of a board: size, layers, and counts of everything on it.
+
+    Args:
+        file_path: Path to the .kicad_pcb file.
+
+    Returns board (bounding box, width, height, area less cutouts; null if the
+    outline isn't closed), thickness, copper_layers, footprints (by side and
+    kind), pads, nets, traces (length by layer, min_width), vias by type,
+    min_drill, zones (and how many are unfilled), rule_areas and
+    unrouted_connections. Lengths in mm, areas in mm2. Requires pcbnew (KiCad 8).
+    """
+    return board_queries.statistics(file_path)
+
+
+@mcp.tool()
+def pcb_check_placement(file_path: str) -> dict:
+    """Check where parts are: overlapping courtyards and parts beyond the board edge.
+
+    Quicker than pcb_run_drc and meant for placing parts before routing. It
+    doesn't check pads, tracks or heights.
+
+    Args:
+        file_path: Path to the .kicad_pcb file.
+
+    Returns ok, overlaps (a, b, side, the shared area in mm2 and its box as
+    [left, top, right, bottom]), outside (parts whose courtyard is partly or
+    entirely off the board or over a cutout, with outside_percent; normal for
+    connectors that stick out), missing_courtyard (parts that couldn't be checked
+    for overlap; doesn't affect ok) and outline ("ok", or that it is missing or
+    not closed, so nothing could be checked against it). Requires pcbnew
+    (KiCad 8).
+    """
+    return board_queries.check_placement(file_path)
+
+
+@mcp.tool()
+def pcb_move_footprints(file_path: str, moves: list[dict]) -> dict:
+    """Move or turn several footprints in a single operation.
+
+    Args:
+        file_path: Path to the .kicad_pcb file.
+        moves: List of {"reference", "x", "y", "rotation"}. Positions are in mm
+            and rotation in degrees; leave out what should stay as it is. A UUID
+            works in place of a reference.
+
+    Fails without moving anything if one entry is wrong or not found. Returns
+    {moved: count}. Tracks don't move along.
+    """
+    return {"moved": board_edit.move_footprints(file_path, moves)}
+
+
+@mcp.tool()
+def pcb_set_footprint_flags(
+    file_path: str,
+    references: list[str],
+    locked: bool | None = None,
+    dnp: bool | None = None,
+    exclude_from_bom: bool | None = None,
+    exclude_from_position_files: bool | None = None,
+) -> dict:
+    """Lock footprints, or mark them "do not populate" or left out of outputs.
+
+    Args:
+        file_path: Path to the .kicad_pcb file.
+        references: Reference designators (or UUIDs) to change.
+        locked: True to lock against moving in KiCad, False to unlock. The tools here move locked parts regardless.
+        dnp: Do not populate.
+        exclude_from_bom: Leave out of the bill of materials.
+        exclude_from_position_files: Leave out of pick-and-place files.
+
+    Flags not given stay as they are. All but locked also exist in the
+    schematic, and updating the board from it in KiCad sets them to match, so set
+    them there too. Fails without changing anything if a part isn't found.
+    Returns {updated: number of footprints}.
+    """
+    return {"updated": board_edit.set_footprint_flags(
+        file_path, references, locked, dnp, exclude_from_bom, exclude_from_position_files)}
+
+
+@mcp.tool()
+def pcb_add_traces(file_path: str, traces: list[dict]) -> dict:
+    """Add several traces in a single operation.
+
+    Args:
+        file_path: Path to the .kicad_pcb file.
+        traces: List of {"net_name", "layer", "width", "points"}, all required
+            and as for pcb_add_trace.
+
+    Fails without adding anything if one entry is wrong. Returns uuids, a list
+    with the UUIDs of each trace's segments.
+    """
+    return {"uuids": board_edit.add_traces(file_path, traces)}
+
+
+@mcp.tool()
+def pcb_add_vias(file_path: str, vias: list[dict]) -> dict:
+    """Add several vias in a single operation.
+
+    Args:
+        file_path: Path to the .kicad_pcb file.
+        vias: List of {"net_name", "x", "y", "size", "drill", "via_type",
+            "layers"}. Only the first three are required; the rest are as for
+            pcb_add_via, with the same defaults.
+
+    Fails without adding anything if one entry is wrong. Returns the UUIDs.
+    """
+    return {"uuids": board_edit.add_vias(file_path, vias)}
+
+
+@mcp.tool()
+def pcb_add_stitching_vias(
+    file_path: str,
+    zone_uuid: str,
+    spacing: float = 5.0,
+    size: float = 0.6,
+    drill: float = 0.3,
+    clearance: float = 0,
+    max_vias: int = 300,
+    dry_run: bool = False,
+) -> dict:
+    """Tie a zone to its net's copper on other layers with a grid of through vias.
+
+    Vias go where the filled zone overlaps filled copper of the same net on at
+    least one other layer. They keep the board's and net classes' clearance to
+    other nets, holes and the board edge, and stay off pads and out of rule areas
+    that bar vias. Rules in a .kicad_dru file are not considered. Fill zones first
+    (pcb_fill_zones). Afterwards refill them, since zones of other nets on layers
+    in between have to make room, and run DRC. Running it again adds nothing where
+    vias already are.
+
+    Args:
+        file_path: Path to the .kicad_pcb file.
+        zone_uuid: UUID of a copper zone with a net.
+        spacing: Grid pitch in mm (default 5).
+        size: Via diameter in mm (default 0.6).
+        drill: Drill diameter in mm (default 0.3).
+        clearance: Extra-wide clearance in mm to other copper and the edge, used
+            where it exceeds the rules (default 0).
+        max_vias: Fails if more would be added (default 300).
+        dry_run: Return the positions without adding vias.
+
+    Returns net, vias (count), positions, dry_run, and skipped: why the other grid
+    points were left out, with counts. Requires pcbnew (KiCad 8).
+    """
+    logger.info("pcb_add_stitching_vias: %s spacing=%s dry_run=%s", zone_uuid, spacing, dry_run)
+    return board_edit.add_stitching_vias(
+        file_path, zone_uuid, spacing, size, drill, clearance, max_vias, dry_run)
+
+
+@mcp.tool()
+def pcb_add_keepout(
+    file_path: str,
+    layers: str | list[str],
+    outline_points: list[list[float]],
+    not_allowed: list[str] | None = None,
+    name: str = "",
+) -> dict:
+    """Add a rule area (keepout), for example under an antenna.
+
+    Args:
+        file_path: Path to the .kicad_pcb file.
+        layers: A copper layer, a list of them, or "*.Cu" for all.
+        outline_points: List of at least 3 [x, y] pairs in mm.
+        not_allowed: What to keep out, any of "tracks", "vias", "pads",
+            "copperpour" and "footprints". Default: tracks, vias and copperpour.
+        name: Optional name.
+
+    Returns the UUID. Refill zones afterwards (pcb_fill_zones).
+    """
+    kinds = ("tracks", "vias", "copperpour") if not_allowed is None else not_allowed
+    return {"uuid": board_edit.add_keepout(file_path, layers, outline_points, kinds, name)}
+
+
+@mcp.tool()
+def pcb_update_zone(
+    file_path: str,
+    zone_uuid: str,
+    name: str | None = None,
+    layers: str | list[str] | None = None,
+    priority: int | None = None,
+    clearance: float | None = None,
+    min_thickness: float | None = None,
+    pad_connection: str | None = None,
+    thermal_gap: float | None = None,
+    thermal_bridge_width: float | None = None,
+    not_allowed: list[str] | None = None,
+    outline_points: list[list[float]] | None = None,
+    locked: bool | None = None,
+) -> dict:
+    """Change settings of a copper zone or rule area. What isn't given stays as it is.
+
+    Args:
+        file_path: Path to the .kicad_pcb file.
+        zone_uuid: UUID of the zone.
+        name: New name; "" removes it.
+        layers: A copper layer, a list of them, or "*.Cu".
+        priority: Whole number >= 0; higher fills first where zones overlap.
+        clearance: Clearance to other nets in mm.
+        min_thickness: Thinnest copper to leave, in mm.
+        pad_connection: "thermal", "solid", "none" or "thru_hole_only".
+        thermal_gap: Gap around thermal pads in mm.
+        thermal_bridge_width: Width of thermal spokes in mm; KiCad wants it no
+            smaller than min_thickness.
+        not_allowed: Only for a rule area: what to keep out; see pcb_add_keepout.
+        outline_points: New boundary, at least 3 [x, y] pairs in mm. Holes in the
+            old one are dropped.
+        locked: Whether it is locked in KiCad.
+
+    Settings from priority to thermal_bridge_width are only for copper zones. Use
+    pcb_set_zone_net for the net. Returns updated (false if there is no such zone)
+    and needs_refill: the copper stays as it was until pcb_fill_zones.
+    """
+    result = board_edit.update_zone(
+        file_path, zone_uuid, name=name, layers=layers, priority=priority, clearance=clearance,
+        min_thickness=min_thickness, pad_connection=pad_connection, thermal_gap=thermal_gap,
+        thermal_bridge_width=thermal_bridge_width, not_allowed=not_allowed,
+        outline_points=outline_points, locked=locked)
+    return {"updated": result is not None, **(result or {})}
+
+
+@mcp.tool()
+def pcb_delete_zones(file_path: str, uuids: list[str]) -> dict:
+    """Delete copper zones and rule areas by UUID, with their filled copper.
+
+    Args:
+        file_path: Path to the .kicad_pcb file.
+        uuids: List of zone UUIDs to delete.
+
+    Fails without deleting anything if several zones share a UUID; see
+    pcb_repair_uuids. Returns list of booleans indicating which were found and
+    deleted. Refill the remaining zones afterwards (pcb_fill_zones).
+    """
+    results = pcb.delete_elements_batch(file_path, uuids, element_type="zone")
+    return {"results": results, "deleted_count": sum(results)}
+
+
+@mcp.tool()
+def pcb_add_text(
+    file_path: str,
+    text: str,
+    x: float,
+    y: float,
+    layer: str = "F.SilkS",
+    size: float = 1.0,
+    thickness: float | None = None,
+    rotation: float = 0,
+    horizontal: str = "center",
+    vertical: str = "center",
+    bold: bool = False,
+    italic: bool = False,
+    mirror: bool | None = None,
+    knockout: bool = False,
+) -> dict:
+    """Add text to a silkscreen, fabrication, copper or other layer.
+
+    Args:
+        file_path: Path to the .kicad_pcb file.
+        text: The text; newlines make several lines. KiCad fills in variables such
+            as ${REVISION}.
+        x: X position in mm of the point the text is aligned to.
+        y: Y position in mm.
+        layer: Any layer but Edge.Cuts (default "F.SilkS"). On copper, the text has
+            no net, and DRC checks its clearance.
+        size: Letter height and width in mm (default 1).
+        thickness: Line thickness in mm (default 15 percent of size, 20 if bold).
+        rotation: Degrees, counterclockwise.
+        horizontal: "left", "center" or "right" (default "center").
+        vertical: "top", "center" or "bottom" (default "center").
+        bold: Mark as bold.
+        italic: Slanted letters.
+        mirror: Mirror the text. By default on for back layers ("B...."), so that
+            it reads correctly on the board.
+        knockout: Draw a filled box with the letters left out.
+
+    Returns the UUID, which pcb_delete_graphics can remove.
+    """
+    uuid = board_edit.add_text(
+        file_path, text, x, y, layer, size, thickness, rotation, horizontal, vertical,
+        bold, italic, mirror, knockout)
+    return {"uuid": uuid}
+
+
+@mcp.tool()
+def pcb_add_graphic(
+    file_path: str,
+    shape: str,
+    layer: str,
+    start: list[float] | None = None,
+    end: list[float] | None = None,
+    mid: list[float] | None = None,
+    center: list[float] | None = None,
+    radius: float | None = None,
+    points: list[list[float]] | None = None,
+    width: float = 0.15,
+    filled: bool = False,
+) -> dict:
+    """Draw a shape on a layer without copper, such as silkscreen or fabrication.
+
+    Args:
+        file_path: Path to the .kicad_pcb file.
+        shape: "line" (start, end), "rect" (start and end are opposite corners),
+            "circle" (center, radius), "arc" (start, a point mid way along, end) or
+            "polygon" (points, at least 3). Give exactly those, as [x, y] in mm.
+        layer: Layer name, e.g. "F.SilkS", "B.Fab" or "User.Drawings". For
+            Edge.Cuts, prefer pcb_set_board_outline and pcb_add_board_cutouts, which
+            check the result.
+        width: Line width in mm (default 0.15).
+        filled: Fill a rect, circle or polygon.
+
+    Returns the UUID, which pcb_delete_graphics can remove.
+    """
+    uuid = board_edit.add_graphic(
+        file_path, shape, layer, start=start, end=end, mid=mid, center=center, radius=radius,
+        points=points, width=width, filled=filled)
+    return {"uuid": uuid}
+
+
+@mcp.tool()
+def pcb_delete_graphics(file_path: str, uuids: list[str]) -> dict:
+    """Delete texts, shapes, dimensions and images by UUID in a single operation.
+
+    Doesn't touch those that belong to a footprint.
+
+    Args:
+        file_path: Path to the .kicad_pcb file.
+        uuids: List of UUIDs, from pcb_read with sections "texts" and "graphics".
+
+    Fails without deleting anything if several items share a UUID; see
+    pcb_repair_uuids. Returns list of booleans indicating which were found and
+    deleted.
+    """
+    results = pcb.delete_elements_batch(file_path, uuids, element_type=board_edit.GRAPHIC_TAGS)
     return {"results": results, "deleted_count": sum(results)}
 
 
