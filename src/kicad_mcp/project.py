@@ -57,10 +57,44 @@ def project_path(path: str) -> Path:
     return p if p.suffix == ".kicad_pro" else p.with_suffix(".kicad_pro")
 
 
+def default_settings(name: str) -> dict:
+    """Settings of a new project; KiCad uses its own defaults for all it doesn't find."""
+    return {
+        "board": {"design_settings": {"rules": {}}},
+        "meta": {"filename": f"{name}.kicad_pro", "version": 1},
+        "net_settings": {
+            "classes": [{
+                "bus_width": 12,
+                "clearance": 0.2,
+                "diff_pair_gap": 0.25,
+                "diff_pair_via_gap": 0.25,
+                "diff_pair_width": 0.2,
+                "line_style": 0,
+                "microvia_diameter": 0.3,
+                "microvia_drill": 0.1,
+                "name": "Default",
+                "pcb_color": "rgba(0, 0, 0, 0.000)",
+                "schematic_color": "rgba(0, 0, 0, 0.000)",
+                "track_width": 0.2,
+                "via_diameter": 0.6,
+                "via_drill": 0.3,
+                "wire_width": 6,
+            }],
+            "meta": {"version": 3},
+            "netclass_patterns": [],
+        },
+        "text_variables": {},
+    }
+
+
 def _load(path: str) -> tuple[Path, dict]:
+    """The project file's path and content, or default settings if the design has none yet."""
     pro = project_path(path)
     if not pro.exists():
-        raise FileNotFoundError(f"Project file not found: {pro}")
+        if any(pro.with_suffix(suffix).exists() for suffix in (".kicad_pcb", ".kicad_sch")):
+            return pro, default_settings(pro.stem)
+        raise FileNotFoundError(
+            f"Project file not found: {pro}, and there is no board or schematic of that name.")
     data = json.loads(pro.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
         raise ValueError(f"{pro} is not a KiCad project file.")
@@ -78,8 +112,8 @@ def _locks_project(fn: _F) -> _F:
 
 
 def _save(pro: Path, data: dict) -> None:
-    # KiCad writes 2-space indented JSON with a trailing newline
-    atomic_write_text(pro, json.dumps(data, indent=2) + "\n")
+    # KiCad writes 2-space indented UTF-8 JSON with a trailing newline
+    atomic_write_text(pro, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
 
 
 def list_net_classes(path: str) -> dict:
