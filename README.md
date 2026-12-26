@@ -212,7 +212,7 @@ Use the Python version that has KiCad's `pcbnew` module (typically Python 3.13 o
 
 - **Work from schematic to board:** `project_create`, place and connect symbols, `schematic_run_erc`, `sync_schematic_to_pcb`, move the parts (`pcb_check_placement`), `pcb_autoroute`, `pcb_fill_zones`, `pcb_run_drc`, then `pcb_export_manufacturing`.
 - **Syncing** works like KiCad's "Update PCB from Schematic": parts are matched by symbol, then by reference, and updated in place. Use `dry_run` to see the changes first. Footprints that aren't in the schematic are only listed, unless `delete_extra` is set.
-- **Autorouting** returns "success" only if nothing is left to route, otherwise "incomplete" with the open nets. Results differ from run to run, and Freerouting sometimes leaves a short track with a loose end, which DRC reports as `track_dangling`.
+- **Autorouting** returns "success" only if nothing is left to route, otherwise "incomplete" with the open nets. Results differ from run to run, and Freerouting sometimes leaves a short track with a loose end, which DRC reports as `track_dangling`. Text and graphics drawn in copper are kept clear, unless they have a net or lie on a pad.
 - **Fab presets** (`jlcpcb-2layer`, `jlcpcb-4layer`) are limits, not recommended values, as published by JLCPCB on 2026-12-24.
 - **BOM part numbers** for JLCPCB come from an `LCSC` field on the symbols.
 - **Old boards** can hold items that share a UUID, which edits by UUID refuse to touch. `pcb_repair_uuids` gives them their own; try its `dry_run` first. Boards from KiCad 5 or older have to be converted with `pcb_upgrade_format` before other tools can read them.

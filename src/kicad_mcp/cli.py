@@ -497,23 +497,6 @@ def export_netlist(
     return output_path
 
 
-def export_dsn(file_path: str, output_path: str) -> str:
-    """Export PCB to Specctra DSN format for autorouting, using pcbnew.
-
-    Raises RuntimeError if KiCad can't export the board, e.g. because two
-    footprints have the same reference.
-    """
-    _run_pcbnew(
-        "import pcbnew\n"
-        f"board = pcbnew.LoadBoard({str(file_path)!r})\n"
-        f"if not pcbnew.ExportSpecctraDSN(board, {str(output_path)!r}):\n"
-        "    raise SystemExit('KiCad could not export the board as Specctra DSN. Every '\n"
-        "                     'footprint needs a reference that no other footprint has.')\n",
-        timeout=PCBNEW_TIMEOUT,
-    )
-    return output_path
-
-
 def _edit_with_pcbnew(
     file_path: str, statements: str, timeout: int, memory: int = PCBNEW_MEMORY,
 ) -> str:
