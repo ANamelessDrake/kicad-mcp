@@ -11,14 +11,13 @@ mm = lambda v: round(v / 1e6, 6)
 at = lambda p: [mm(p.x), mm(p.y)]
 name = lambda layer: board.GetStandardLayerName(layer)
 names = lambda lset: sorted(name(i) for i in lset.CuStack())
-kinds = {pcbnew.VIATYPE_THROUGH: "through", pcbnew.VIATYPE_BLIND_BURIED: "blind/buried",
-         pcbnew.VIATYPE_MICROVIA: "micro"}
+kinds = {pcbnew.VIATYPE_THROUGH: "through", pcbnew.VIATYPE_MICROVIA: "micro"}
 uid = lambda item: item.m_Uuid.AsString()
 out = {"traces": {}, "vias": {}, "zones": {}, "pads": [], "footprints": [], "groups": {}}
 for t in board.GetTracks():
     if t.GetClass() == "PCB_VIA":
         out["vias"][uid(t)] = [at(t.GetPosition()), mm(t.GetWidth()), mm(t.GetDrillValue()),
-            kinds[t.GetViaType()], [name(t.TopLayer()), name(t.BottomLayer())], t.GetNetname(),
+            kinds.get(t.GetViaType(), "blind/buried"), [name(t.TopLayer()), name(t.BottomLayer())], t.GetNetname(),
             t.IsLocked()]
     else:
         out["traces"][uid(t)] = [at(t.GetStart()), at(t.GetEnd()), mm(t.GetWidth()),

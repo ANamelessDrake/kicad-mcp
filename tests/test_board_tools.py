@@ -169,7 +169,7 @@ def test_shapes_reach_kicad(empty):
     polygon = server.pcb_add_graphic(empty, "polygon", "F.SilkS", points=[[0, 0], [4, 0], [4, 3]],
                                      filled=True, width=0)
     seen = kicad(empty, """{s.m_Uuid.AsString(): (s.ShowShape(), s.GetLayerName(), s.GetWidth(),
-        s.IsFilled(), round(s.GetLength()) if s.ShowShape() in ('Line', 'Arc') else 0)
+        (s.IsSolidFill if hasattr(s, 'IsSolidFill') else s.IsFilled)(), round(s.GetLength()) if s.ShowShape() in ('Line', 'Arc') else 0)
         for s in board.GetDrawings()}""")
     assert seen == {
         line["uuid"]: ("Line", "F.Silkscreen", 150000, False, round(math.hypot(4, 1) * 1e6)),
@@ -270,7 +270,7 @@ def test_keepout(empty):
     server.pcb_update_zone(empty, one, not_allowed=["tracks"])
     assert kicad(empty, """{z.m_Uuid.AsString(): (z.GetIsRuleArea(), z.GetZoneName(),
         len(list(z.GetLayerSet().CuStack())), z.GetDoNotAllowTracks(), z.GetDoNotAllowVias(),
-        z.GetDoNotAllowPads(), z.GetDoNotAllowCopperPour(), z.GetDoNotAllowFootprints())
+        z.GetDoNotAllowPads(), (z.GetDoNotAllowZoneFills if hasattr(z, 'GetDoNotAllowZoneFills') else z.GetDoNotAllowCopperPour)(), z.GetDoNotAllowFootprints())
         for z in board.Zones()}""") == {
         every: (True, "antenna", 4, True, True, False, True, False),
         one: (True, "", 1, True, False, False, False, False)}

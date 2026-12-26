@@ -12,6 +12,8 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
 from dataclasses import dataclass
 from functools import lru_cache
@@ -19,14 +21,12 @@ from pathlib import Path
 
 from .sexp_parser import RawFloat, SexpList, SexpNode, SexpParseError, parse_file
 
-_SYMBOL_ENV_VARS = ("KICAD_SYMBOL_DIR", "KICAD9_SYMBOL_DIR", "KICAD8_SYMBOL_DIR")
-_FOOTPRINT_ENV_VARS = ("KICAD_FOOTPRINT_DIR", "KICAD9_FOOTPRINT_DIR", "KICAD8_FOOTPRINT_DIR")
-_MODEL_ENV_VARS = ("KICAD_3DMODEL_DIR", "KICAD9_3DMODEL_DIR", "KICAD8_3DMODEL_DIR")
 _DEFAULT_SYMBOL_DIRS = ("/usr/share/kicad/symbols", "/usr/local/share/kicad/symbols")
 _DEFAULT_FOOTPRINT_DIRS = ("/usr/share/kicad/footprints", "/usr/local/share/kicad/footprints")
 _DEFAULT_MODEL_DIRS = ("/usr/share/kicad/3dmodels", "/usr/local/share/kicad/3dmodels")
 
-_CONFIG_VERSION = "8.0"
+_DEFAULT_VERSION = "8.0"  # assumed if KiCad can't be asked
+_KNOWN_MAJORS = (10, 9, 8)
 KINDS = ("symbol", "footprint")
 _TABLE_FILES = {"symbol": "sym-lib-table", "footprint": "fp-lib-table"}
 _SUFFIXES = {"symbol": ".kicad_sym", "footprint": ".pretty"}
@@ -35,8 +35,30 @@ _SUFFIXES = {"symbol": ".kicad_sym", "footprint": ".pretty"}
 _MAX_PROJECT_LEVELS = 3
 
 
-def _resolve_dir(env_vars: tuple[str, ...], defaults: tuple[str, ...]) -> Path:
-    for var in env_vars:
+@lru_cache(maxsize=1)
+def kicad_version() -> str:
+    """The installed KiCad's version as its folders are named, e.g. "8.0"."""
+    exe = shutil.which("kicad-cli")
+    if exe:
+        try:
+            result = subprocess.run([exe, "version"], stdin=subprocess.DEVNULL,
+                                    capture_output=True, text=True, timeout=30)
+        except (OSError, subprocess.TimeoutExpired):
+            return _DEFAULT_VERSION
+        match = re.search(r"^(\d+\.\d+)\.", result.stdout, re.MULTILINE)
+        if match:
+            return match.group(1)
+    return _DEFAULT_VERSION
+
+
+def _variable(suffix: str) -> str:
+    """The installed version's name of a path variable, e.g. KICAD8_SYMBOL_DIR."""
+    return f"KICAD{kicad_version().split('.')[0]}_{suffix}"
+
+
+def _resolve_dir(suffix: str, defaults: tuple[str, ...]) -> Path:
+    others = [f"KICAD{major}_{suffix}" for major in _KNOWN_MAJORS]
+    for var in (f"KICAD_{suffix}", _variable(suffix), *others):
         value = os.environ.get(var)
         if value:
             return Path(value)
@@ -48,19 +70,20 @@ def _resolve_dir(env_vars: tuple[str, ...], defaults: tuple[str, ...]) -> Path:
 
 def symbol_dir() -> Path:
     """Directory holding KiCad's .kicad_sym symbol libraries."""
-    return _resolve_dir(_SYMBOL_ENV_VARS, _DEFAULT_SYMBOL_DIRS)
+    return _resolve_dir("SYMBOL_DIR", _DEFAULT_SYMBOL_DIRS)
 
 
 def footprint_dir() -> Path:
     """Directory holding KiCad's .pretty footprint libraries."""
-    return _resolve_dir(_FOOTPRINT_ENV_VARS, _DEFAULT_FOOTPRINT_DIRS)
+    return _resolve_dir("FOOTPRINT_DIR", _DEFAULT_FOOTPRINT_DIRS)
 
 
 def config_dir() -> Path:
     """The user's KiCad settings directory (global tables, kicad_common.json).
 
     KICAD_CONFIG_HOME replaces the base directory, not the version folder
-    below it. Falls back to the newest version present if 8.0 is not.
+    below it. Falls back to the newest version present if the installed
+    one has none.
     """
     override = os.environ.get("KICAD_CONFIG_HOME")
     if override:
@@ -72,7 +95,7 @@ def config_dir() -> Path:
     else:
         base = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "kicad"
 
-    preferred = base / _CONFIG_VERSION
+    preferred = base / kicad_version()
     if preferred.is_dir() or not base.is_dir():
         return preferred
     versions = [d for d in base.iterdir() if d.is_dir() and re.fullmatch(r"\d+\.\d+", d.name)]
@@ -81,7 +104,7 @@ def config_dir() -> Path:
 
 def _user_data_dir() -> Path:
     base = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share")
-    return base / "kicad" / _CONFIG_VERSION
+    return base / "kicad" / kicad_version()
 
 
 # ── Path variables ──────────────────────────────────────────────────────────
@@ -129,7 +152,7 @@ def _lookup_var(name: str, project_dir: Path | None) -> str | None:
     if not match:
         return None
     suffix = match.group(1)
-    current = f"KICAD8_{suffix}"
+    current = _variable(suffix)
     value = os.environ.get(current) or user_vars.get(current)
     if value:
         return value
@@ -138,7 +161,7 @@ def _lookup_var(name: str, project_dir: Path | None) -> str | None:
     if suffix == "FOOTPRINT_DIR":
         return str(footprint_dir())
     if suffix == "3DMODEL_DIR":
-        return str(_resolve_dir(_MODEL_ENV_VARS, _DEFAULT_MODEL_DIRS))
+        return str(_resolve_dir("3DMODEL_DIR", _DEFAULT_MODEL_DIRS))
     if suffix == "TEMPLATE_DIR":
         return str(symbol_dir().parent / "template")
     if suffix == "3RD_PARTY":

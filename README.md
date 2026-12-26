@@ -74,8 +74,8 @@ Use the Python version that has KiCad's `pcbnew` module (typically Python 3.13 o
 
 | Variable | Description | Default |
 |---|---|---|
-| `KICAD_SYMBOL_DIR` | KiCad symbol library directory (falls back to `KICAD9_SYMBOL_DIR`, then `KICAD8_SYMBOL_DIR`) | `/usr/share/kicad/symbols` |
-| `KICAD_FOOTPRINT_DIR` | KiCad footprint library directory (falls back to `KICAD9_FOOTPRINT_DIR`, then `KICAD8_FOOTPRINT_DIR`) | `/usr/share/kicad/footprints` |
+| `KICAD_SYMBOL_DIR` | KiCad symbol library directory (falls back to the installed version's own variable, e.g. `KICAD8_SYMBOL_DIR`) | `/usr/share/kicad/symbols` |
+| `KICAD_FOOTPRINT_DIR` | KiCad footprint library directory (falls back to the installed version's own variable, e.g. `KICAD8_FOOTPRINT_DIR`) | `/usr/share/kicad/footprints` |
 | `KICAD_3DMODEL_DIR` | KiCad 3D model directory | `/usr/share/kicad/3dmodels` |
 | `KICAD_MCP_LOG_LEVEL` | Log level (DEBUG, INFO, WARNING, ERROR) | `INFO` |
 | `KICAD_MCP_LOG_FILE` | Optional log file path | *(stderr only)* |

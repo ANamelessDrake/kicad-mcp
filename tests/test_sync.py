@@ -1,6 +1,7 @@
 """Tests for updating a board from its schematic, checked by KiCad's own comparison."""
 
 import json
+import shutil
 from pathlib import Path
 
 import pytest
@@ -325,8 +326,7 @@ class TestHierarchy:
         demo = Path("/usr/share/kicad/demos/complex_hierarchy")
         if not demo.is_dir():
             pytest.skip("KiCad demos not installed")
-        for file in demo.iterdir():
-            (tmp_path / file.name).write_bytes(file.read_bytes())
+        shutil.copytree(demo, tmp_path, dirs_exist_ok=True)
         sch = str(tmp_path / "complex_hierarchy.kicad_sch")
         board = tmp_path / "complex_hierarchy.kicad_pcb"
         pcb.sync_from_schematic(sch, str(board))

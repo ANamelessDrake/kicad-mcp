@@ -48,6 +48,7 @@ class SexpList:
     """A parenthesized S-expression list, e.g. (symbol (lib_id "Device:R") ...)."""
 
     children: list[SexpNode] = field(default_factory=list)
+    nets_by_name = False  # set on a board whose file names its nets, see board_nets
 
     @property
     def tag(self) -> str | None:
@@ -368,9 +369,15 @@ FIRST_BOARD_VERSION = 20200826
 
 
 def parse_file(file_path: str) -> SexpList:
-    """Parse a KiCad file and return the S-expression tree."""
+    """Parse a KiCad file and return the S-expression tree.
+
+    The nets of a board are always numbered in it, see board_nets.
+    """
     with guard.when_free(lambda: open(file_path, "r", encoding="utf-8")) as f:
-        return parse(f.read())
+        root = parse(f.read())
+    if root.tag == guard.BOARD.root_tag:
+        board_nets.number_nets(root)
+    return root
 
 
 def load_design(file_path: str, kind: guard.FileKind) -> SexpList:
@@ -406,4 +413,9 @@ def write_files(files: Iterable[tuple[str, SexpList]]) -> None:
     files = list(files)
     for path, root in files:
         guard.check_content(path, root.tag)
-    guard.atomic_write_texts([(path, format_sexp(root) + "\n") for path, root in files])
+    guard.atomic_write_texts([
+        (path, format_sexp(board_nets.name_nets(root) if root.nets_by_name else root) + "\n")
+        for path, root in files])
+
+
+from . import board_nets  # noqa: E402  (it needs SexpList)

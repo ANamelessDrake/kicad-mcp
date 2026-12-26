@@ -140,9 +140,9 @@ class TestLayers:
             pcb.add_trace(board, "GND", layer, 0.3, [(0, 0), (1, 1)])
         out = _pcbnew(
             f"b = pcbnew.LoadBoard({board!r})\n"
-            "print(sorted(t.GetLayer() for t in b.GetTracks() if t.GetWidth() == 300000))"
+            "print(sorted(pcbnew.LayerName(t.GetLayer()) for t in b.GetTracks() if t.GetWidth() == 300000))"
         )
-        assert out.strip() == "[0, 2]"
+        assert out.strip() == "['F.Cu', 'In2.Cu']"
 
 
 @needs_symbol_libs

@@ -13,6 +13,9 @@ from tests.library_helpers import (
 FOOTPRINT = ('(footprint "{0}" (version 20240108) (generator "test") (layer "F.Cu") '
              '(descr "custom {0}") (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu")))')
 
+# The installed version's variable, e.g. KICAD8_SYMBOL_DIR
+SYMBOL_VAR = libtables._variable("SYMBOL_DIR")
+
 
 @pytest.fixture
 def env(tmp_path, monkeypatch):
@@ -23,7 +26,7 @@ def env(tmp_path, monkeypatch):
     class Env:
         root = tmp_path
         project = tmp_path / "project"
-        config = tmp_path / "config" / "8.0"
+        config = tmp_path / "config" / libtables.kicad_version()
         good = tmp_path / "good" / "lib.kicad_sym"
         other = tmp_path / "other" / "lib.kicad_sym"
 
@@ -50,10 +53,10 @@ def env(tmp_path, monkeypatch):
     (installed / "Stock.kicad_sym").write_text(symbol_lib(simple_symbol(pins=3)))
     (e.project / "t.kicad_pro").write_text("{}")
     for name in ("KICAD_SYMBOL_DIR", "KICAD8_SYMBOL_DIR", "KICAD9_SYMBOL_DIR",
-                 "KICAD6_SYMBOL_DIR", "MYLIBS"):
+                 "KICAD10_SYMBOL_DIR", "KICAD6_SYMBOL_DIR", "MYLIBS"):
         monkeypatch.delenv(name, raising=False)
-    monkeypatch.setenv("KICAD8_SYMBOL_DIR", str(installed))
-    monkeypatch.setenv("KICAD8_FOOTPRINT_DIR", str(tmp_path / "no-footprints"))
+    monkeypatch.setenv(SYMBOL_VAR, str(installed))
+    monkeypatch.setenv(SYMBOL_VAR.replace("SYMBOL", "FOOTPRINT"), str(tmp_path / "no-footprints"))
     monkeypatch.setenv("KICAD_CONFIG_HOME", str(tmp_path / "config"))
     e.installed = installed
     return e
@@ -108,8 +111,8 @@ def _apply(env, monkeypatch, case):
         env.project_table(row("Lib", "${MYLIBS}/lib.kicad_sym"))
         return 1
     if case == "older version's variable":
-        monkeypatch.delenv("KICAD8_SYMBOL_DIR")
-        env.variables(KICAD8_SYMBOL_DIR=str(env.good.parent))
+        monkeypatch.delenv(SYMBOL_VAR)
+        env.variables(**{SYMBOL_VAR: str(env.good.parent)})
         env.project_table(row("Lib", "${KICAD6_SYMBOL_DIR}/lib.kicad_sym"))
         return 1
     raise AssertionError(case)
@@ -162,12 +165,12 @@ def test_installed_directory_is_the_last_resort(env):
 
 
 def test_builtin_variables_without_environment(env, monkeypatch):
-    monkeypatch.delenv("KICAD8_SYMBOL_DIR")
+    monkeypatch.delenv(SYMBOL_VAR)
     monkeypatch.setenv("KICAD_SYMBOL_DIR", str(env.installed))
     for name in ("KICAD8_SYMBOL_DIR", "KICAD7_SYMBOL_DIR"):
         assert libtables.expand_path(f"${{{name}}}/x") == f"{env.installed}/x"
     assert libtables.expand_path("${KICAD8_3RD_PARTY}/x").replace("\\", "/").endswith(
-        "/kicad/8.0/3rdparty/x")
+        f"/kicad/{libtables.kicad_version()}/3rdparty/x")
     assert libtables.expand_path("${UNKNOWN_THING}/x") == "${UNKNOWN_THING}/x"
 
 
@@ -237,6 +240,7 @@ def test_project_is_found_from_a_sheet_in_a_subfolder(env):
 
 
 def test_config_dir_falls_back_to_the_newest_version(tmp_path, monkeypatch):
+    monkeypatch.setattr(libtables, "kicad_version", lambda: "8.0")
     monkeypatch.setenv("KICAD_CONFIG_HOME", str(tmp_path))
     for version in ("7.0", "9.0", "10.0", "backup"):
         (tmp_path / version).mkdir()

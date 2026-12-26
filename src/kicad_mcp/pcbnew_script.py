@@ -252,6 +252,12 @@ def statistics(board):
 # ── Placement ───────────────────────────────────────────────────────────────
 
 
+def combine(operation, other):
+    """Run a polygon operation. Before KiCad 9 they need to be told how to simplify."""
+    mode = getattr(pcbnew.SHAPE_POLY_SET, "PM_FAST", None)
+    operation(other) if mode is None else operation(other, mode)
+
+
 def placement(board):
     shape = board_shape(board)
     solid = pcbnew.SHAPE_POLY_SET()
@@ -271,7 +277,7 @@ def placement(board):
         cuts = any(g.GetLayer() == pcbnew.Edge_Cuts for g in fp.GraphicalItems())
         body = pcbnew.SHAPE_POLY_SET(found[0][1] if found else fp.GetBoundingHull())
         whole = body.Area()
-        body.BooleanSubtract(solid if cuts else shape, pcbnew.SHAPE_POLY_SET.PM_FAST)
+        combine(body.BooleanSubtract, solid if cuts else shape)
         off = body.Area()
         if off > 1e6 and whole:  # more than a square micron
             outside.append({**label, "position": point(fp.GetPosition()),
@@ -281,7 +287,7 @@ def placement(board):
             if side != side_b or a is b or not box_a.Intersects(box_b):
                 continue
             common = pcbnew.SHAPE_POLY_SET(area_a)
-            common.BooleanIntersection(area_b, pcbnew.SHAPE_POLY_SET.PM_FAST)
+            combine(common.BooleanIntersection, area_b)
             if common.Area() > 1e6:
                 overlaps.append({"a": a, "b": b, "side": side,
                                  "area": round(common.Area() / 1e12, 4), "box": box(common.BBox())})
