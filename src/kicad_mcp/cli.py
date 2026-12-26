@@ -11,7 +11,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from . import board_items, bom, checks, netlist
+from . import board_items, bom, checks, install, netlist
 from .guard import BOARD, SCHEMATIC, atomic_write_texts, check_content, check_path, edits
 from .sexp_parser import is_old_board, parse, parse_file
 
@@ -36,16 +36,12 @@ def _find_pcbnew_python() -> str | None:
     if _pcbnew_python_cache is not None:
         return _pcbnew_python_cache
 
-    import sys
-    env = {**__import__("os").environ, "DISPLAY": "", "WAYLAND_DISPLAY": ""}
-    for python in [sys.executable, "python3.13", "python3.12", "python3"]:
-        py = shutil.which(python) if not python.startswith("/") else python
-        if not py:
-            continue
+    env = {**os.environ, "DISPLAY": "", "WAYLAND_DISPLAY": ""}
+    for py in install.pythons():
         try:
             result = subprocess.run(
                 [py, "-c", "import pcbnew; print('ok')"],
-                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10, env=env,
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30, env=env,
             )
             if result.returncode == 0 and "ok" in result.stdout:
                 _pcbnew_python_cache = py
@@ -95,7 +91,7 @@ def _run_pcbnew(script: str, timeout: int = 60, memory: int = PCBNEW_MEMORY) -> 
             "pcbnew Python module not found on any Python interpreter. "
             "Install KiCad 8 or later (it bundles pcbnew with its Python)."
         )
-    env = {**__import__("os").environ, "DISPLAY": "", "WAYLAND_DISPLAY": ""}
+    env = {**os.environ, "DISPLAY": "", "WAYLAND_DISPLAY": ""}
     try:
         result = subprocess.run(
             [py, "-c", dies_with_parent() + _limit_memory(memory) + script],
@@ -113,7 +109,7 @@ def _run_pcbnew(script: str, timeout: int = 60, memory: int = PCBNEW_MEMORY) -> 
 
 def _find_kicad_cli() -> str | None:
     """Find the kicad-cli executable."""
-    return shutil.which("kicad-cli")
+    return install.find_cli()
 
 
 def _process_output(result: subprocess.CompletedProcess) -> str:

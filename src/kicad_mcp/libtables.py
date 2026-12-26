@@ -12,18 +12,14 @@ from __future__ import annotations
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 
+from . import install
 from .sexp_parser import RawFloat, SexpList, SexpNode, SexpParseError, parse_file
-
-_DEFAULT_SYMBOL_DIRS = ("/usr/share/kicad/symbols", "/usr/local/share/kicad/symbols")
-_DEFAULT_FOOTPRINT_DIRS = ("/usr/share/kicad/footprints", "/usr/local/share/kicad/footprints")
-_DEFAULT_MODEL_DIRS = ("/usr/share/kicad/3dmodels", "/usr/local/share/kicad/3dmodels")
 
 _DEFAULT_VERSION = "8.0"  # assumed if KiCad can't be asked
 _KNOWN_MAJORS = (10, 9, 8)
@@ -38,7 +34,7 @@ _MAX_PROJECT_LEVELS = 3
 @lru_cache(maxsize=1)
 def kicad_version() -> str:
     """The installed KiCad's version as its folders are named, e.g. "8.0"."""
-    exe = shutil.which("kicad-cli")
+    exe = install.find_cli()
     if exe:
         try:
             result = subprocess.run([exe, "version"], stdin=subprocess.DEVNULL,
@@ -56,7 +52,8 @@ def _variable(suffix: str) -> str:
     return f"KICAD{kicad_version().split('.')[0]}_{suffix}"
 
 
-def _resolve_dir(suffix: str, defaults: tuple[str, ...]) -> Path:
+def _resolve_dir(suffix: str, kind: str) -> Path:
+    defaults = install.library_dirs(kind)
     others = [f"KICAD{major}_{suffix}" for major in _KNOWN_MAJORS]
     for var in (f"KICAD_{suffix}", _variable(suffix), *others):
         value = os.environ.get(var)
@@ -70,12 +67,12 @@ def _resolve_dir(suffix: str, defaults: tuple[str, ...]) -> Path:
 
 def symbol_dir() -> Path:
     """Directory holding KiCad's .kicad_sym symbol libraries."""
-    return _resolve_dir("SYMBOL_DIR", _DEFAULT_SYMBOL_DIRS)
+    return _resolve_dir("SYMBOL_DIR", "symbols")
 
 
 def footprint_dir() -> Path:
     """Directory holding KiCad's .pretty footprint libraries."""
-    return _resolve_dir("FOOTPRINT_DIR", _DEFAULT_FOOTPRINT_DIRS)
+    return _resolve_dir("FOOTPRINT_DIR", "footprints")
 
 
 def config_dir() -> Path:
@@ -103,6 +100,8 @@ def config_dir() -> Path:
 
 
 def _user_data_dir() -> Path:
+    if sys.platform in ("win32", "darwin"):
+        return Path.home() / "Documents" / "KiCad" / kicad_version()
     base = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share")
     return base / "kicad" / kicad_version()
 
@@ -161,7 +160,7 @@ def _lookup_var(name: str, project_dir: Path | None) -> str | None:
     if suffix == "FOOTPRINT_DIR":
         return str(footprint_dir())
     if suffix == "3DMODEL_DIR":
-        return str(_resolve_dir("3DMODEL_DIR", _DEFAULT_MODEL_DIRS))
+        return str(_resolve_dir("3DMODEL_DIR", "3dmodels"))
     if suffix == "TEMPLATE_DIR":
         return str(symbol_dir().parent / "template")
     if suffix == "3RD_PARTY":

@@ -71,3 +71,27 @@ jobs:
       - name: Download Freerouting
         run: /opt/venv/bin/python -c "from kicad_mcp import freerouting; print(freerouting._get_freerouting_jar())"
       - run: /opt/venv/bin/python -m pytest -q -ra -n auto
+
+  # KiCad as the Windows and macOS installers leave it: not on the PATH
+  installed:
+    name: Installed KiCad, ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: windows-latest, install: choco install kicad -y --no-progress}
+          - {os: macos-latest, install: brew install --cask kicad}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - run: python -m pip install -e ".[dev]"
+      - run: ${{ matrix.install }}
+      - run: python tests/smoke.py
+      - name: Whole test suite (trial)
+        if: always()
+        continue-on-error: true
+        run: python -m pytest -q -ra -n auto
