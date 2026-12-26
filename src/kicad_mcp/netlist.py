@@ -73,9 +73,13 @@ def parse_xml(path: str) -> Netlist:
             sheet_file=flags.get("Sheetfile", ""),
             footprint_filters=flags.get("ki_fp_filters", ""),
         ))
+    # KiCad 10 adds the pin number to each pin's name: K_1
+    numbered = re.match(r"Eeschema \d{2}\.", root.findtext("design/tool") or "") is not None
     for net in root.iterfind("nets/net"):
         result.nets[net.get("name", "")] = [
-            Pin(node.get("ref", ""), node.get("pin", ""), node.get("pinfunction", ""),
+            Pin(node.get("ref", ""), node.get("pin", ""),
+                node.get("pinfunction", "").removesuffix(
+                    f"_{node.get('pin', '')}" if numbered else ""),
                 node.get("pintype", ""))
             for node in net.iterfind("node")
         ]

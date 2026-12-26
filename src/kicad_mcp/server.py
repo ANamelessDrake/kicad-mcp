@@ -55,7 +55,7 @@ logger = _configure_logging()
 mcp = ThreadedFastMCP(
     "kicad",
     instructions=(
-        "KiCad 8 schematic and PCB design tools. Edits to one file run one at a time, "
+        "Schematic and PCB design tools for KiCad 8, 9 and 10. Edits to one file run one at a time, "
         "also across servers; a call fails without changing anything if the file stays "
         "busy for 30 s. A \"warning\" in an edit's result means the file is open in "
         "KiCad: tell the user to reload it there (File > Revert) before saving, or "
@@ -995,7 +995,7 @@ def schematic_run_erc(
     - counts: {by_severity, by_type, by_category} over all violations,
       whatever the filters and limit.
 
-    Fails if the schematic can't be loaded. Requires KiCad 8.
+    Fails if the schematic can't be loaded. Requires KiCad.
     """
     logger.info("schematic_run_erc: %s", file_path)
     return checks.summarize(cli.run_erc(file_path, timeout), severity, types, limit=limit)
@@ -1734,7 +1734,7 @@ def pcb_fill_zones(file_path: str) -> dict:
 
     Zone outlines added with pcb_add_zone have no copper until filled. Run
     this before DRC or Gerber export (pcb_export_manufacturing refills
-    automatically). Requires the pcbnew Python module (KiCad 8).
+    automatically). Requires the pcbnew Python module.
 
     Args:
         file_path: Path to the .kicad_pcb file.
@@ -1754,7 +1754,7 @@ def pcb_set_copper_layers(
     Uses KiCad's pcbnew API, which also writes the layer table and stackup.
     Layers in power_layers (e.g. ["In1.Cu"]) become type "power": Freerouting
     keeps signal traces off them and lets vias pass through. Add a zone on
-    that layer (pcb_add_zone) for the plane itself. Requires pcbnew (KiCad 8).
+    that layer (pcb_add_zone) for the plane itself. Requires pcbnew.
 
     Args:
         file_path: Path to the .kicad_pcb file.
@@ -1960,7 +1960,7 @@ def pcb_get_footprint(file_path: str, reference: str) -> dict:
     Returns what pcb_read gives for a footprint (pads have "absolute_position" on
     the board) plus "bounding_box" and "bounding_box_with_text" as
     [left, top, right, bottom], and "courtyards": side, bounding box, area (mm2)
-    and corner points. Positions are in mm. Requires pcbnew (KiCad 8).
+    and corner points. Positions are in mm. Requires pcbnew.
     """
     return board_queries.footprint_details(file_path, reference)
 
@@ -1979,7 +1979,7 @@ def pcb_get_net(file_path: str, net: str) -> dict:
     (the pads as joined by copper; more than one group means connections are
     missing between them) and loose_tracks (pieces of track or via that reach no
     pad). Filled zones count as copper, unfilled ones don't: there is a "note" if
-    that matters. Requires pcbnew (KiCad 8).
+    that matters. Requires pcbnew.
     """
     return board_queries.net_details(file_path, net)
 
@@ -1995,7 +1995,7 @@ def pcb_get_statistics(file_path: str) -> dict:
     outline isn't closed), thickness, copper_layers, footprints (by side and
     kind), pads, nets, traces (length by layer, min_width), vias by type,
     min_drill, zones (and how many are unfilled), rule_areas and
-    unrouted_connections. Lengths in mm, areas in mm2. Requires pcbnew (KiCad 8).
+    unrouted_connections. Lengths in mm, areas in mm2. Requires pcbnew.
     """
     return board_queries.statistics(file_path)
 
@@ -2015,8 +2015,7 @@ def pcb_check_placement(file_path: str) -> dict:
     entirely off the board or over a cutout, with outside_percent; normal for
     connectors that stick out), missing_courtyard (parts that couldn't be checked
     for overlap; doesn't affect ok) and outline ("ok", or that it is missing or
-    not closed, so nothing could be checked against it). Requires pcbnew
-    (KiCad 8).
+    not closed, so nothing could be checked against it). Requires pcbnew.
     """
     return board_queries.check_placement(file_path)
 
@@ -2129,7 +2128,7 @@ def pcb_add_stitching_vias(
         dry_run: Return the positions without adding vias.
 
     Returns net, vias (count), positions, dry_run, and skipped: why the other grid
-    points were left out, with counts. Requires pcbnew (KiCad 8).
+    points were left out, with counts. Requires pcbnew.
     """
     logger.info("pcb_add_stitching_vias: %s spacing=%s dry_run=%s", zone_uuid, spacing, dry_run)
     return board_edit.add_stitching_vias(
@@ -2358,7 +2357,7 @@ def pcb_run_drc(
       whatever the filters and limit.
     - parity_checked: false if there was no usable schematic; parity_note says why.
 
-    Fails if the board can't be loaded. Requires KiCad 8.
+    Fails if the board can't be loaded. Requires KiCad.
     """
     logger.info("pcb_run_drc: %s", file_path)
     violations, parity_note = cli.run_drc_with_parity(file_path, timeout)
@@ -2704,7 +2703,7 @@ def get_netlist(
     Returns the netlist text, or for compact {nets, net_count, unconnected_pins}:
     nets maps each net name to [{ref, pin, function}] (function is the pin's
     name, left out if it has none); unconnected_pins lists pins in the same form.
-    Fails if the net or component does not exist. Requires KiCad 8.
+    Fails if the net or component does not exist. Requires KiCad.
     """
     if format not in ("kicad", "compact"):
         raise ValueError(f"Unknown format {format!r}; use 'kicad' or 'compact'.")

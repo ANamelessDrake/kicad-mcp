@@ -5,11 +5,15 @@ from pathlib import Path
 
 import pytest
 
-from kicad_mcp import cli, schematic, sheet_items, sheets
+from kicad_mcp import cli, library, schematic, sheet_items, sheets
 from kicad_mcp.schematic import read_schematic
 from kicad_mcp.sexp_parser import parse, parse_file
 from tests.conftest import needs_kicad_cli, needs_symbol_libs
 from tests.schematic_helpers import BAR_PART, add_test_parts, make_design, nets, place
+
+# KiCad 9 moved it
+NPN = ("Device:Q_NPN_BCE" if library.load_symbol("Device", "Q_NPN_BCE")
+       else "Transistor_BJT:Q_NPN_BCE")
 
 pytestmark = needs_kicad_cli
 
@@ -188,7 +192,7 @@ class TestMirrorAndMoveWire:
     @pytest.mark.parametrize("mirror", ["x", "y"])
     @pytest.mark.parametrize("rotation", [0, 90])
     def test_pins_are_where_kicad_has_them(self, sch, mirror, rotation):
-        place(sch, "Q1", 50.8, 50.8, "Device:Q_NPN_BCE", rotation=rotation, mirror=mirror)
+        place(sch, "Q1", 50.8, 50.8, NPN, rotation=rotation, mirror=mirror)
         pins = schematic.get_pin_positions(sch, "Q1")
         for i, pin in enumerate(pins):
             place(sch, f"P{i + 1}", pin["x"], pin["y"])

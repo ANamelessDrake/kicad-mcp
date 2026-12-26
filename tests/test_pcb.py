@@ -285,7 +285,7 @@ class TestFootprintGeometry:
         fp = _fp_node(path, "Q1")
         at, layers = _pad(fp, "1")
         assert at[:2] == [-0.9375, 0.95]
-        assert layers == ["B.Cu", "B.Paste", "B.Mask"]
+        assert sorted(layers) == ["B.Cu", "B.Mask", "B.Paste"]
         pad1 = next(p for p in read_pcb(path).footprints[0].pads if p.number == "1")
         assert (pad1.absolute_position.x, pad1.absolute_position.y) == (49.0625, 50.95)
 
@@ -295,7 +295,8 @@ class TestFootprintGeometry:
         assert flip_footprint(path, "Q1", "B.Cu")
         fp = _fp_node(path, "Q1")
         assert read_pcb(path).footprints[0].rotation == 150
-        assert _pad(fp, "1") == ([-0.9375, 0.95, 150], ["B.Cu", "B.Paste", "B.Mask"])
+        at, layers = _pad(fp, "1")
+        assert (at, sorted(layers)) == ([-0.9375, 0.95, 150], ["B.Cu", "B.Mask", "B.Paste"])
         assert _ref_text(fp) == ([0, 2.4, 150], True)
 
     def test_flip_twice_restores_front(self, tmp_dir):

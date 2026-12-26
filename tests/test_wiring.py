@@ -6,7 +6,7 @@ from kicad_mcp import schematic
 from kicad_mcp.schematic import read_schematic
 from kicad_mcp.sexp_parser import parse, parse_file, write_file
 from kicad_mcp.wiring import insert_item, new_junction, key
-from tests.conftest import needs_kicad_cli
+from tests.conftest import KICAD_MAJOR, needs_kicad_cli
 from tests.schematic_helpers import BAR_PART, add_test_parts, nets, place
 
 pytestmark = needs_kicad_cli
@@ -73,6 +73,7 @@ class TestConnecting:
         assert nets(sch) == [{"P1.1", "P2.1", "P3.1", "P4.1"}]
         assert schematic.add_junction(sch, 15 * G, 10 * G) == {**result, "created": False}
 
+    @pytest.mark.skipif(KICAD_MAJOR >= 9, reason="later versions treat it in other ways")
     def test_junction_dot_alone_does_not_connect(self, sch):
         """The KiCad behaviour that makes splitting the wires necessary."""
         points(sch, ("P1", 10, 10), ("P2", 20, 10), ("P3", 15, 5), ("P4", 15, 15))

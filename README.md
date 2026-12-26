@@ -1,6 +1,6 @@
 # KiCad MCP Server
 
-An MCP (Model Context Protocol) server that allows LLMs to programmatically create, read, and modify KiCad 8 schematic (`.kicad_sch`) and PCB layout (`.kicad_pcb`) files.
+An MCP (Model Context Protocol) server that allows LLMs to programmatically create, read, and modify KiCad schematic (`.kicad_sch`) and PCB layout (`.kicad_pcb`) files.
 
 ## Features
 
@@ -17,7 +17,7 @@ An MCP (Model Context Protocol) server that allows LLMs to programmatically crea
 ## Requirements
 
 - Python 3.10+
-- KiCad 8 (for `kicad-cli`, `pcbnew` and the libraries)
+- KiCad 8, 9 or 10 (for `kicad-cli`, `pcbnew` and the libraries). The tests run against all three.
 - Java 21 or later (optional, for autorouting). [Freerouting](https://github.com/freerouting/freerouting/releases) 2.1.0 is downloaded and verified on first use.
 - `rsvg-convert`, Inkscape or ImageMagick (optional, for images the client can look at)
 
@@ -74,8 +74,8 @@ Use the Python version that has KiCad's `pcbnew` module (typically Python 3.13 o
 
 | Variable | Description | Default |
 |---|---|---|
-| `KICAD_SYMBOL_DIR` | KiCad symbol library directory (falls back to `KICAD9_SYMBOL_DIR`, then `KICAD8_SYMBOL_DIR`) | `/usr/share/kicad/symbols` |
-| `KICAD_FOOTPRINT_DIR` | KiCad footprint library directory (falls back to `KICAD9_FOOTPRINT_DIR`, then `KICAD8_FOOTPRINT_DIR`) | `/usr/share/kicad/footprints` |
+| `KICAD_SYMBOL_DIR` | KiCad symbol library directory (falls back to the installed version's own variable, e.g. `KICAD8_SYMBOL_DIR`) | `/usr/share/kicad/symbols` |
+| `KICAD_FOOTPRINT_DIR` | KiCad footprint library directory (falls back to the installed version's own variable, e.g. `KICAD8_FOOTPRINT_DIR`) | `/usr/share/kicad/footprints` |
 | `KICAD_3DMODEL_DIR` | KiCad 3D model directory | `/usr/share/kicad/3dmodels` |
 | `KICAD_MCP_LOG_LEVEL` | Log level (DEBUG, INFO, WARNING, ERROR) | `INFO` |
 | `KICAD_MCP_LOG_FILE` | Optional log file path | *(stderr only)* |

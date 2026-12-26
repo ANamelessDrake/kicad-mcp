@@ -11,7 +11,7 @@ from collections import Counter
 from collections.abc import Callable
 from pathlib import Path
 
-from . import cli, freerouting, geometry, pcb, sync, validate
+from . import board_queries, cli, freerouting, geometry, pcb, sync, validate
 from .board_items import flag, item_uuid, xy
 from .guard import BOARD, atomic_write_text, edits
 from .project import copy_with_settings
@@ -142,7 +142,12 @@ def _autoroute_freerouting(
         notes.append(f"No net is in net class {', '.join(unknown)}, given in ignore_net_classes.")
     if unrouted:
         notes.append(f"{unrouted} connection(s) are still unrouted.")
-        if run.timed_out:
+        off_board = _parts_off_the_board(file_path)
+        if off_board:
+            more = f" and {len(off_board) - 10} more" if len(off_board) > 10 else ""
+            notes.append(f"These parts are outside the board outline, where nothing is routed: "
+                         f"{', '.join(off_board[:10])}{more}. Move them onto the board first.")
+        elif run.timed_out:
             notes.append(f"Time ran out after {timeout} s; the partial result was kept. Run again "
                          "with a longer timeout to continue from it.")
         elif run.passes >= max_passes:
@@ -243,6 +248,12 @@ def _length(track: SexpList) -> float:
 
 
 # ── Connections ─────────────────────────────────────────────────────────────
+
+
+def _parts_off_the_board(file_path: str) -> list[str]:
+    """References of the footprints that lie entirely outside the board outline."""
+    outside = board_queries.ask_kicad("placement", file_path)["outside"]
+    return sorted(part["ref"] for part in outside if part["outside_percent"] >= 100)
 
 
 def _connectivity(board: Path, save_filled: bool = False) -> dict:

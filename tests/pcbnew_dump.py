@@ -11,14 +11,13 @@ mm = lambda v: round(v / 1e6, 6)
 at = lambda p: [mm(p.x), mm(p.y)]
 name = lambda layer: board.GetStandardLayerName(layer)
 names = lambda lset: sorted(name(i) for i in lset.CuStack())
-kinds = {pcbnew.VIATYPE_THROUGH: "through", pcbnew.VIATYPE_BLIND_BURIED: "blind/buried",
-         pcbnew.VIATYPE_MICROVIA: "micro"}
+kinds = {pcbnew.VIATYPE_THROUGH: "through", pcbnew.VIATYPE_MICROVIA: "micro"}
 uid = lambda item: item.m_Uuid.AsString()
 out = {"traces": {}, "vias": {}, "zones": {}, "pads": [], "footprints": [], "groups": {}}
 for t in board.GetTracks():
     if t.GetClass() == "PCB_VIA":
-        out["vias"][uid(t)] = [at(t.GetPosition()), mm(t.GetWidth()), mm(t.GetDrillValue()),
-            kinds[t.GetViaType()], [name(t.TopLayer()), name(t.BottomLayer())], t.GetNetname(),
+        out["vias"][uid(t)] = [at(t.GetPosition()), mm(t.GetFrontWidth() if hasattr(t, "GetFrontWidth") else t.GetWidth()), mm(t.GetDrillValue()),
+            kinds.get(t.GetViaType(), "blind/buried"), [name(t.TopLayer()), name(t.BottomLayer())], t.GetNetname(),
             t.IsLocked()]
     else:
         out["traces"][uid(t)] = [at(t.GetStart()), at(t.GetEnd()), mm(t.GetWidth()),
@@ -38,7 +37,8 @@ for f in board.GetFootprints():
 for g in board.Groups():
     out["groups"][g.GetName()] = sorted(uid(i) for i in g.GetItems())
 poly = pcbnew.SHAPE_POLY_SET()
-out["outline_ok"] = board.GetBoardPolygonOutlines(poly)
+out["outline_ok"] = (board.GetBoardPolygonOutlines(poly) if int(pcbnew.GetMajorMinorVersion().split(".")[0]) < 10
+                     else board.GetBoardPolygonOutlines(poly, False))
 out["outline_area"] = poly.Area() / 1e12
 out["outlines"] = poly.OutlineCount()
 out["cutouts"] = sum(poly.HoleCount(i) for i in range(poly.OutlineCount()))

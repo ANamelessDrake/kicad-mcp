@@ -1,14 +1,15 @@
 """Tests for updating a board from its schematic, checked by KiCad's own comparison."""
 
 import json
+import shutil
 from pathlib import Path
 
 import pytest
 
 from kicad_mcp import cli, layout, pcb, schematic, sync
 from kicad_mcp.board_items import item_uuid
-from kicad_mcp.sexp_parser import parse, parse_file, write_file
-from tests.conftest import needs_footprint_libs, needs_kicad_cli, needs_symbol_libs
+from kicad_mcp.sexp_parser import QuotedString, parse, parse_file, write_file
+from tests.conftest import KICAD_MAJOR, needs_footprint_libs, needs_kicad_cli, needs_symbol_libs
 
 pytestmark = [needs_symbol_libs, needs_footprint_libs, needs_kicad_cli]
 
@@ -193,6 +194,16 @@ class TestUpdate:
         assert result["changed"] is False and result["updated_footprints"] == []
         assert (Path(board).read_bytes(), Path(board).stat().st_mtime_ns) == (before, stamp)
 
+    def test_root_sheet_name_is_the_one_of_kicads_own_update(self, design):
+        """Its window writes a name that the netlists of kicad-cli don't have."""
+        sch, board = design
+        assert _footprint(board, "R1").find_value("sheetname") == ("Root" if KICAD_MAJOR < 9 else "/")
+        root = parse_file(board)
+        for fp in root.find_all("footprint"):
+            fp.find("sheetname").children[1] = QuotedString("Wurzel")  # translated
+        write_file(board, root)
+        assert pcb.sync_from_schematic(sch, board)["changed"] is False
+
     def test_dry_run_reports_without_writing(self, design, tmp_path):
         sch, board = design
         before = Path(board).read_bytes()
@@ -325,8 +336,7 @@ class TestHierarchy:
         demo = Path("/usr/share/kicad/demos/complex_hierarchy")
         if not demo.is_dir():
             pytest.skip("KiCad demos not installed")
-        for file in demo.iterdir():
-            (tmp_path / file.name).write_bytes(file.read_bytes())
+        shutil.copytree(demo, tmp_path, dirs_exist_ok=True)
         sch = str(tmp_path / "complex_hierarchy.kicad_sch")
         board = tmp_path / "complex_hierarchy.kicad_pcb"
         pcb.sync_from_schematic(sch, str(board))
@@ -390,7 +400,8 @@ def test_legacy_library_arc_keeps_the_board_loadable(tmp_path):
     board = str(tmp_path / "b.kicad_pcb")
     pcb.place_footprint(board, "old:ARC", "X1", "v", 50, 50)
     found = cli.run_drc(board)  # raises if KiCad can't load it
-    assert [v.message for v in found if v.type == "lib_footprint_mismatch"] == []
+    if KICAD_MAJOR < 10:  # which finds any footprint this old different
+        assert [v.message for v in found if v.type == "lib_footprint_mismatch"] == []
     arc = _footprint(board, "X1").find("fp_arc")
     assert arc.find("end").children[1:] == [0, 1]
 
