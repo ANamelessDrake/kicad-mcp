@@ -365,7 +365,7 @@ def format_sexp(node: SexpNode) -> str:
 
 def parse_file(file_path: str) -> SexpList:
     """Parse a KiCad file and return the S-expression tree."""
-    with open(file_path, "r", encoding="utf-8") as f:
+    with guard.when_free(lambda: open(file_path, "r", encoding="utf-8")) as f:
         return parse(f.read())
 
 

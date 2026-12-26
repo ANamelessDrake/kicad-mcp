@@ -28,7 +28,7 @@ def fail_on_replace(monkeypatch, name, after=0):
         if os.path.basename(dst) == name:
             seen.append(dst)
             if len(seen) > after:
-                raise OSError(errno.EACCES, "Permission denied")
+                raise OSError(errno.ENOSPC, "No space left")
         real(src, dst)
 
     monkeypatch.setattr(guard.os, "replace", replace)
@@ -48,7 +48,7 @@ def test_all_are_written(three, tmp_path):
 def test_failed_replace_undoes_the_others(three, tmp_path, monkeypatch, failing, backwards):
     before = contents(tmp_path)
     fail_on_replace(monkeypatch, failing)
-    with pytest.raises(OSError, match="Permission denied"):
+    with pytest.raises(OSError, match="No space left"):
         atomic_write_texts([(p, "new") for p in (three[::-1] if backwards else three)])
     assert contents(tmp_path) == before  # and no temporary files
 
@@ -69,7 +69,7 @@ def test_old_content_is_kept_if_it_cannot_be_put_back(three, tmp_path, monkeypat
     def replace(src, dst):
         calls.append(dst)
         if len(calls) > 1:
-            raise OSError(errno.EACCES, "Permission denied")
+            raise OSError(errno.ENOSPC, "No space left")
         real(src, dst)
 
     monkeypatch.setattr(guard.os, "replace", replace)
@@ -108,7 +108,7 @@ class TestDesigns:
         before = self.snapshot(tmp_path)
         names = sorted([os.path.basename(root), os.path.basename(sub)])
         fail_on_replace(monkeypatch, names[-1])
-        with pytest.raises(OSError, match="Permission denied"):
+        with pytest.raises(OSError, match="No space left"):
             schematic.annotate(root, whole_design=True)
         assert self.snapshot(tmp_path) == before
         monkeypatch.undo()
@@ -118,6 +118,28 @@ class TestDesigns:
         root, _ = make_design(tmp_path)
         before = self.snapshot(tmp_path)
         fail_on_replace(monkeypatch, os.path.basename(root))
-        with pytest.raises(OSError, match="Permission denied"):
+        with pytest.raises(OSError, match="No space left"):
             sheets.add_sheet(root, "New", "new.kicad_sch", 50, 200)
         assert self.snapshot(tmp_path) == before  # the new sheet's file is gone again
+
+
+@pytest.mark.parametrize("platform,tries", [("win32", 3), ("linux", 1)])
+def test_denied_access_is_retried_on_windows_only(three, monkeypatch, platform, tries):
+    """Windows denies it while any other process has the file open."""
+    real, calls = os.replace, []
+
+    def replace(src, dst):
+        calls.append(dst)
+        if len(calls) < 3:
+            raise PermissionError(errno.EACCES, "Access is denied")
+        real(src, dst)
+
+    monkeypatch.setattr(guard.os, "replace", replace)
+    monkeypatch.setattr(guard.sys, "platform", platform)
+    if platform == "win32":
+        guard.atomic_write_text(three[0], "new")
+        assert three[0].read_text() == "new"
+    else:
+        with pytest.raises(PermissionError):
+            guard.atomic_write_text(three[0], "new")
+    assert len(calls) == tries

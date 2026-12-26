@@ -19,6 +19,7 @@ import os
 import random
 import re
 import shutil
+import sys
 import tempfile
 import threading
 import time
@@ -37,6 +38,7 @@ except ImportError:  # Windows
 logger = logging.getLogger("kicad_mcp")
 
 _F = TypeVar("_F", bound=Callable[..., Any])
+_T = TypeVar("_T")
 
 DEFAULT_LOCK_TIMEOUT = 30.0
 
@@ -140,7 +142,7 @@ def atomic_write_texts(files: Iterable[tuple[str | Path, str]]) -> None:
         for target, _ in staged[:-1]:  # nothing can fail after the last one
             backups[target] = _copy_beside(target) if os.path.exists(target) else None
         for target, new in staged:
-            os.replace(new, target)
+            when_free(lambda: os.replace(new, target))
             replaced.append(target)
     except BaseException as e:
         if len(replaced) < len(files):
@@ -154,6 +156,22 @@ def atomic_write_texts(files: Iterable[tuple[str | Path, str]]) -> None:
         note_if_open_in_kicad(path)
 
 
+def when_free(action: Callable[[], _T]) -> _T:
+    """Do something with a file, on Windows again for up to 2 s while access is denied.
+
+    Windows refuses to replace or open a file at the moments another process
+    has it open, be it a virus scanner or a server that only looks up its path.
+    """
+    deadline = time.monotonic() + 2
+    while True:
+        try:
+            return action()
+        except PermissionError:
+            if sys.platform != "win32" or time.monotonic() > deadline:
+                raise
+        time.sleep(random.uniform(0.005, 0.05))
+
+
 def _put_back(replaced: list[str], backups: dict[str, str | None], cause: BaseException) -> None:
     """Undo replacements. Raises if one can't be undone, naming where its old content is."""
     stuck = []
@@ -161,9 +179,9 @@ def _put_back(replaced: list[str], backups: dict[str, str | None], cause: BaseEx
         backup = backups[target]
         try:
             if backup is None:
-                os.unlink(target)
+                when_free(lambda: os.unlink(target))
             else:
-                os.replace(backup, target)
+                when_free(lambda: os.replace(backup, target))
         except OSError as e:
             if backup is not None:
                 backups[target] = None  # keep it: it is the only copy
