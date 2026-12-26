@@ -1,0 +1,73 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Everything that doesn't need KiCad
+  python:
+    name: ${{ matrix.os }}, Python ${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-latest, python: "3.10"}
+          - {os: ubuntu-latest, python: "3.13"}
+          - {os: windows-latest, python: "3.13"}
+          - {os: macos-latest, python: "3.13"}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m pip install -e ".[dev]"
+      - run: python -m pytest -q -ra -n auto
+
+  # The whole suite, with real KiCad, its libraries and Freerouting
+  kicad:
+    name: KiCad ${{ matrix.kicad }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    container:
+      image: kicad/kicad:${{ matrix.kicad }}
+      options: --user root
+    strategy:
+      fail-fast: false
+      matrix:
+        kicad: ["8.0"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Install Python packages and an SVG converter
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends python3-venv librsvg2-bin
+          python3 -m venv --system-site-packages /opt/venv
+          /opt/venv/bin/pip install -e ".[dev]"
+      - name: Set up KiCad's library tables, as its first start does
+        run: |
+          mkdir -p ~/.config/kicad/${{ matrix.kicad }}
+          cp /usr/share/kicad/template/*-lib-table ~/.config/kicad/${{ matrix.kicad }}/
+      - name: Show versions
+        run: |
+          kicad-cli version
+          /opt/venv/bin/python -c "import sys, pcbnew; print(sys.version, pcbnew.GetBuildVersion())"
+          java -version
+          ls /usr/share/kicad /usr/share/kicad/demos || true
+      - name: Download Freerouting
+        run: /opt/venv/bin/python -c "from kicad_mcp import freerouting; print(freerouting._get_freerouting_jar())"
+      - run: /opt/venv/bin/python -m pytest -q -ra -n auto

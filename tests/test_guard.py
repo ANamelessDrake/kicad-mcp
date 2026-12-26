@@ -3,7 +3,6 @@
 import json
 import os
 import shutil
-import signal
 import subprocess
 import sys
 import threading
@@ -283,6 +282,7 @@ class TestLocking:
         assert added > 3
         assert len(pcb.read_pcb(str(board)).vias) == 1 + added
 
+    @pytest.mark.skipif(sys.platform == "win32", reason="lock files are never removed there")
     def test_replaced_lock_file_is_noticed(self, board, monkeypatch):
         """A waiter may open a lock file just before its holder removes it.
 
@@ -344,7 +344,7 @@ class TestLocking:
         assert holder.stdout.readline() == "held\n"
         with pytest.raises(guard.FileBusyError), guard.file_lock(board, timeout=0.1):
             pass
-        holder.send_signal(signal.SIGKILL)
+        holder.kill()
         holder.wait(10)
         holder.stdout.close()
         with guard.file_lock(board, timeout=5):
@@ -353,8 +353,9 @@ class TestLocking:
     def test_reentrant_and_leaves_no_files(self, board):
         with guard.file_lock(board), guard.file_lock(board):
             pcb.add_via(str(board), "GND", 1, 1)
-            assert len(os.listdir(guard.lock_dir())) == 1
-        assert os.listdir(guard.lock_dir()) == []
+            if sys.platform != "win32":  # an open file can't be removed there, so they stay
+                assert len(os.listdir(guard.lock_dir())) == 1
+        assert sys.platform == "win32" or os.listdir(guard.lock_dir()) == []
         assert os.listdir(Path(board).parent) == ["b.kicad_pcb"]
 
     def test_autoroute_holds_the_lock_throughout(self, board, monkeypatch):
