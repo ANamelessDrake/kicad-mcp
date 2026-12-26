@@ -1,12 +1,13 @@
 """Tests for autorouting and for running Freerouting."""
 
 import hashlib
+import http.client
 import io
 import os
-import shutil
 import signal
 import subprocess
 import sys
+import tarfile
 import time
 import urllib.error
 import zipfile
@@ -22,17 +23,9 @@ SRC = Path(cli.__file__).parents[1]
 R0805 = "Resistor_SMD:R_0805_2012Metric"
 
 
-def _jar_available():
-    """Whether the tested Freerouting is there already; tests never download it."""
-    return any(p.is_file() and freerouting._sha256(p) == freerouting._JAR_SHA256
-               for p in (freerouting._cache_dir() / f"freerouting-{freerouting.VERSION}.jar",
-                         freerouting._cache_dir() / "freerouting.jar"))
-
-
+# Tests never download it
 needs_freerouting = pytest.mark.skipif(
-    shutil.which("java") is None or not _jar_available(),
-    reason="Java or the Freerouting jar not installed",
-)
+    not freerouting._program_path().is_file(), reason="Freerouting not downloaded yet")
 
 
 @pytest.fixture
@@ -53,6 +46,45 @@ def _without_tracks(path):
     tracks = {id(t) for t in routing._tracks(root)}
     root.children = [c for c in root.children if id(c) not in tracks]
     return root
+
+
+_FONT = "(effects (font (size 3 2) (thickness 0.4)))"
+_LINE = '(stroke (width 0.4) (type solid)) (layer "F.Cu")'
+
+
+@needs_footprint_libs
+@needs_pcbnew
+class TestCopperDrawings:
+    """KiCad's DSN export leaves them out, so tracks used to run through them."""
+
+    def _keepouts(self, board, drawing, footprint=None):
+        root = parse_file(board)
+        (pcb._find_footprint(root, footprint) if footprint else root).append(parse(drawing))
+        write_file(board, root)
+        dsn = Path(board).with_suffix(".dsn")
+        routing._export_dsn(Path(board), dsn)
+        return dsn.read_text().count("keepout")
+
+    @pytest.mark.parametrize("drawing", [
+        f"(gr_line (start 14 4) (end 14 12) {_LINE})",
+        f"(gr_arc (start 14 4) (mid 16 8) (end 14 12) {_LINE})",
+        f"(gr_poly (pts (xy 13 4) (xy 15 4) (xy 15 12)) (fill solid) {_LINE})",
+        f'(gr_text "MM" (at 14 8 90) (layer "F.Cu") {_FONT})',
+        f'(gr_text_box "MM" (start 12 4) (end 16 12) (border yes) {_FONT} {_LINE})',
+    ], ids=["line", "arc", "polygon", "text", "text box"])
+    def test_are_fenced(self, board, drawing):
+        assert self._keepouts(board, drawing) == 1
+
+    def test_in_footprints_are_fenced(self, board):
+        assert self._keepouts(board, f'(fp_text user "MM" (at 6 0) (layer "F.Cu") {_FONT})', "R1") == 1
+
+    @pytest.mark.parametrize("drawing", [
+        f"(gr_line (start 8 8) (end 14 12) {_LINE})",
+        '(gr_line (start 14 4) (end 14 12) (stroke (width 0.4) (type solid)) (layer "F.SilkS"))',
+    ], ids=["on a pad", "not copper"])
+    def test_others_are_left_alone(self, board, drawing):
+        pcb.move_footprint(board, "R1", 8.9, 8)
+        assert self._keepouts(board, drawing) == 0
 
 
 @needs_footprint_libs
@@ -76,7 +108,7 @@ class TestFreerouting:
         assert {v.type for v in cli.run_drc(board)} & {
             "unconnected_items", "shorting_items", "clearance", "tracks_crossing"} == set()
 
-        # Freerouting writes no result for a finished board, which is not an error
+        # Freerouting would rearrange a finished board
         finished = Path(board).read_bytes()
         again = routing.autoroute(board, timeout=60)
         assert again["status"] == "success" and "nothing left to route" in again["note"]
@@ -97,14 +129,15 @@ class TestFreerouting:
         assert not {v.type for v in cli.run_drc(board)} & {"shorting_items", "clearance"}
 
     def test_unroutable_net_is_reported_and_kept_tracks_stay(self, board):
-        """The rule area around R2 keeps the router out, so A and B can't be finished."""
+        """The closed rule area around R2 keeps the router out, so A and B can't be finished."""
         root = parse_file(board)
         root.children.append(parse(
             '(zone (net 0) (net_name "") (layers "F.Cu" "B.Cu") (uuid "0a0a0a0a-0000-4000-8000-000000000001")'
             ' (hatch edge 0.5) (connect_pads (clearance 0)) (min_thickness 0.25)'
             ' (keepout (tracks not_allowed) (vias not_allowed) (pads allowed) (copperpour allowed)'
             ' (footprints allowed)) (fill (thermal_gap 0.5) (thermal_bridge_width 0.5))'
-            ' (polygon (pts (xy 15 15) (xy 25 15) (xy 25 25) (xy 15 25))))'))
+            ' (polygon (pts (xy 14 14) (xy 26 14) (xy 26 26) (xy 14 26) (xy 14 14)'
+            ' (xy 16 16) (xy 16 24) (xy 24 24) (xy 24 16) (xy 16 16))))'))
         write_file(board, root)
         pcb.add_trace(board, "GND", "F.Cu", 0.5, [(19.0875, 8), (19.0875, 5)])
         kept = routing._tracks(parse_file(board))
@@ -117,6 +150,23 @@ class TestFreerouting:
         tracks = routing._tracks(parse_file(board))
         assert all(t in tracks for t in kept)
         assert len({routing._shape(t) for t in tracks}) == len(tracks)
+
+    @pytest.mark.parametrize("drawing", [
+        '(gr_text "MMMM" (at 14 8 90) (layer "F.Cu") (effects (font (size 3 2) (thickness 0.4))))',
+        '(gr_circle (center 20 8) (end 20 13) (stroke (width 0.4) (type solid)) (fill none)'
+        ' (layer "F.Cu"))',
+        '(gr_rect (start 1 1) (end 39 29) (stroke (width 0.4) (type solid)) (fill none)'
+        ' (layer "F.Cu"))',
+    ], ids=["text", "ring around a part", "frame around all parts"])
+    def test_copper_drawings_are_obstacles(self, board, drawing):
+        root = parse_file(board)
+        root.append(parse(drawing))
+        write_file(board, root)
+        before = _without_tracks(board)
+        result = routing.autoroute(board, timeout=60)
+        assert result["status"] == "success"
+        assert _without_tracks(board) == before
+        assert not {"clearance", "shorting_items"} & {v.type for v in cli.run_full_drc(board)}
 
     def test_parts_outside_the_outline_are_named(self, board):
         """Synced parts start beside the board; more passes don't help there."""
@@ -194,7 +244,7 @@ class TestRun:
         fake_java(f'echo "$@" > {tmp_path}/args; echo "(session)" > {ses}', version="25.0.1")
         freerouting.route(dsn, str(ses), _jar(tmp_path / "f.jar", java=25), 10, 7)
         args = (tmp_path / "args").read_text()
-        assert "--router.max_passes=7" in args and "stop_pass_no" not in args
+        assert "-mp 7 " in args and "stop_pass_no" not in args
 
     def test_failures_carry_freeroutings_message(self, tmp_path, dsn, fake_java):
         ses, jar = str(tmp_path / "a.ses"), _jar(tmp_path / "f.jar")
@@ -218,19 +268,54 @@ class TestRun:
         with pytest.raises(RuntimeError, match="not a complete Freerouting jar"):
             freerouting.run_freerouting(dsn, str(tmp_path / "s"), str(tmp_path / "f.jar"))
 
+    @pytest.mark.skipif(sys.platform == "win32", reason="needs a Unix shell")
+    def test_standalone_program_needs_no_java(self, tmp_path, dsn, monkeypatch):
+        """And it must not read or write the user's own Freerouting settings."""
+        ses, program = tmp_path / "a.ses", tmp_path / "freerouting-cli"
+        program.write_text(f'#!/bin/sh\necho "$@" > {tmp_path}/args; echo "(session)" > {ses};'
+                           ' echo "INFO Auto-routing pass #3 on board x was completed in 1 s"')
+        program.chmod(0o755)
+        monkeypatch.delenv("FREEROUTING_JAR", raising=False)
+        monkeypatch.setattr(freerouting, "_find_java", lambda: pytest.fail("asked for Java"))
+        monkeypatch.setattr(freerouting, "get_program", lambda: program)
+        assert freerouting.route(dsn, str(ses), max_passes=7).passes == 3
+        args = (tmp_path / "args").read_text()
+        assert "-mp 7 " in args and "-da" in args and "stop_pass_no" not in args
+        assert "--user_data_path=" in args
+
     def test_missing_input_is_an_error_at_once(self, tmp_path, fake_java):
         fake_java("exec sleep 60")
         with pytest.raises(FileNotFoundError, match="DSN file not found"):
             freerouting.route(str(tmp_path / "none.dsn"), str(tmp_path / "a.ses"), _jar(tmp_path / "f.jar"))
 
 
+def _archive(asset, content):
+    buffer = io.BytesIO()
+    if asset.endswith(".zip"):
+        with zipfile.ZipFile(buffer, "w") as z:
+            z.writestr("freerouting-cli.exe", content)
+    else:
+        with tarfile.open(fileobj=buffer, mode="w:gz") as t:
+            info = tarfile.TarInfo("freerouting-cli")
+            info.size = len(content)
+            t.addfile(info, io.BytesIO(content))
+    return buffer.getvalue()
+
+
 class TestDownload:
-    @pytest.fixture
-    def cache(self, tmp_path, monkeypatch):
-        monkeypatch.delenv("FREEROUTING_JAR", raising=False)
+    @pytest.fixture(params=[("linux", "x86_64"), ("darwin", "arm64"), ("win32", "AMD64"),
+                            ("win32", "ARM64")], ids="-".join)
+    def archive(self, tmp_path, monkeypatch, request):
+        """The archive for one system, which its checksum fits."""
+        system, machine = request.param
         monkeypatch.setattr(freerouting, "_cache_dir", lambda: tmp_path)
-        monkeypatch.setattr(freerouting, "_JAR_SHA256", hashlib.sha256(b"good jar").hexdigest())
-        return tmp_path
+        monkeypatch.setattr(freerouting.platform, "machine", lambda: machine)
+        key = (system, "arm64" if system == "darwin" else "x64")
+        asset = freerouting._PROGRAMS[key][0]
+        content = _archive(asset, b"the program")
+        monkeypatch.setitem(freerouting._PROGRAMS, key, (asset, hashlib.sha256(content).hexdigest()))
+        monkeypatch.setattr(freerouting.sys, "platform", system)
+        return content
 
     def _serve(self, monkeypatch, content):
         requests = []
@@ -244,37 +329,34 @@ class TestDownload:
         monkeypatch.setattr(freerouting.urllib.request, "urlopen", urlopen)
         return requests
 
-    def test_verified_download_is_cached(self, cache, monkeypatch):
-        requests = self._serve(monkeypatch, b"good jar")
-        jar = freerouting._get_freerouting_jar()
-        assert Path(jar).read_bytes() == b"good jar"
-        assert freerouting._get_freerouting_jar() == jar and len(requests) == 1
+    def test_verified_download_is_cached(self, archive, monkeypatch):
+        requests = self._serve(monkeypatch, archive)
+        program = freerouting.get_program()
+        assert program.read_bytes() == b"the program" and os.access(program, os.X_OK)
+        assert freerouting.get_program() == program and len(requests) == 1
 
-    @pytest.mark.parametrize("answer", [b"good j", urllib.error.URLError("no route")])
-    def test_failed_download_leaves_nothing(self, cache, monkeypatch, answer):
+    @pytest.mark.parametrize("answer", [b"altered", urllib.error.URLError("no route"),
+                                        http.client.IncompleteRead(b"")])
+    def test_failed_download_leaves_nothing(self, archive, monkeypatch, answer, tmp_path):
         """A partial download used to be cached for good."""
         self._serve(monkeypatch, answer)
         with pytest.raises(RuntimeError, match="FREEROUTING_JAR"):
-            freerouting._get_freerouting_jar()
-        assert list(cache.iterdir()) == []
+            freerouting.get_program()
+        assert list(tmp_path.iterdir()) == []
 
-    def test_unverified_old_cache_is_not_used(self, cache, monkeypatch):
-        (cache / "freerouting.jar").write_bytes(b"some release that needs Java 25")
-        requests = self._serve(monkeypatch, b"good jar")
-        assert Path(freerouting._get_freerouting_jar()).read_bytes() == b"good jar"
-        assert len(requests) == 1
-        (cache / f"freerouting-{freerouting.VERSION}.jar").unlink()
-        (cache / "freerouting.jar").write_bytes(b"good jar")
-        assert freerouting._get_freerouting_jar() == str(cache / "freerouting.jar")
+    def test_unknown_system(self, archive, monkeypatch):
+        monkeypatch.setattr(freerouting.platform, "machine", lambda: "riscv64")
+        with pytest.raises(RuntimeError, match="no standalone Freerouting for .* riscv64.*FREEROUTING_JAR"):
+            freerouting.get_program()
 
-    def test_missing_override(self, monkeypatch):
+    def test_missing_override(self, monkeypatch, dsn, tmp_path):
         monkeypatch.setenv("FREEROUTING_JAR", "/nowhere/f.jar")
         with pytest.raises(RuntimeError, match="/nowhere/f.jar, which does not exist"):
-            freerouting._get_freerouting_jar()
+            freerouting.route(dsn, str(tmp_path / "a.ses"))
 
 
 def test_ignored_net_classes_are_taken_out_of_the_dsn():
-    """Freerouting 2.1.0 has an option for this but ignores it without a window."""
+    """Freerouting 2.1 has an option for this but ignores it without a window."""
     dsn = ('(network\n    (net A\n      (pins R1-1 R2-1)\n    )\n    (net "GND A(1)"\n'
            '      (pins R1-2 "R3-(x)"\n            R4-1)\n    )\n'
            '    (class kicad_default A\n      (circuit\n      )\n    )\n'

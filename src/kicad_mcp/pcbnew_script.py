@@ -2,8 +2,8 @@
 
 Runs in the Python that has the pcbnew module, which may not be the one the
 server runs in, so this uses nothing else from kicad_mcp. See board_queries.
-Only reads: edits go through the text of the file, which keeps the parts that
-aren't touched as they are.
+Never saves the board: edits go through the text of the file, which keeps the
+parts that aren't touched as they are.
 """
 
 import json
@@ -254,10 +254,10 @@ def statistics(board):
 # ── Placement ───────────────────────────────────────────────────────────────
 
 
-def combine(operation, other):
+def combine(operation, *others):
     """Run a polygon operation. Before KiCad 9 they need to be told how to simplify."""
     mode = getattr(pcbnew.SHAPE_POLY_SET, "PM_FAST", None)
-    operation(other) if mode is None else operation(other, mode)
+    operation(*others) if mode is None else operation(*others, mode)
 
 
 def placement(board):
@@ -444,7 +444,82 @@ def stitching(board, zone_uuid, spacing, size, drill, clearance):
     return {"spots": spots, "skipped": dict(skipped), "net": zone.GetNetname()}
 
 
-QUERIES = {f.__name__: f for f in (footprint, net, statistics, placement, stitching)}
+def _hull(points):
+    """The convex hull of (x, y) points (Andrew's monotone chain)."""
+    points = sorted(set(points))
+    halves = []
+    for ordered in (points, points[::-1]):
+        half = []
+        for p in ordered:
+            while len(half) > 1 and ((half[-1][0] - half[-2][0]) * (p[1] - half[-2][1])
+                                     <= (half[-1][1] - half[-2][1]) * (p[0] - half[-2][0])):
+                half.pop()
+            half.append(p)
+        halves += half[:-1]
+    return halves
+
+
+def _keep_off(board, polygon, layer):
+    """Add a rule area that keeps tracks and vias out."""
+    area = pcbnew.ZONE(board)
+    area.SetIsRuleArea(True)
+    area.SetDoNotAllowTracks(True)
+    area.SetDoNotAllowVias(True)
+    area.SetLayer(layer)
+    area.AddPolygon(pcbnew.VECTOR_VECTOR2I([pcbnew.VECTOR2I(int(x), int(y)) for x, y in polygon]))
+    board.Add(area)
+
+
+def _copper_of(item, layer):
+    """The outlines of a drawing, 0.01 mm wider to make up for corners and rounding.
+
+    Converting a whole layer is the one way Python has in KiCad 8.
+    """
+    alone, shape = pcbnew.BOARD(), pcbnew.SHAPE_POLY_SET()
+    copy = item.Duplicate()
+    if hasattr(copy, "SetTextThickness"):
+        copy.SetTextThickness(copy.GetTextThickness() + iu(0.02))
+    elif hasattr(copy, "SetWidth"):
+        copy.SetWidth(max(copy.GetWidth(), 0) + iu(0.02))
+    alone.Add(copy)
+    alone.ConvertBrdLayerToPolygonalContours(layer, shape)
+    return shape
+
+
+def export_dsn(board, output):
+    """Export for the autorouter, with a fence around copper text and graphics.
+
+    KiCad leaves these out, so tracks would run through them. Those with a net
+    or on a pad get no fence, because the tracks of their net have to reach them.
+    """
+    drawings = list(board.GetDrawings())
+    for fp in board.GetFootprints():
+        drawings += list(fp.GraphicalItems()) + list(fp.GetFields())
+    fences = []
+    for item in drawings:
+        layer = item.GetLayer()
+        hidden = hasattr(item, "IsVisible") and not item.IsVisible()
+        if not pcbnew.IsCopperLayer(layer) or hidden or getattr(item, "GetNetCode", int)() > 0:
+            continue
+        shape = _copper_of(item, layer)
+        if any(pad.IsOnLayer(layer) and shape.Collide(pad.GetEffectiveShape(layer), 0)
+               for pad in board.GetPads()):
+            continue
+        if item.GetClass() in ("PCB_SHAPE", "FP_SHAPE"):
+            combine(shape.Fracture)  # a ring becomes one outline with a slit
+        outlines = [[(p.x, p.y) for p in map(shape.Outline(i).CPoint,
+                                             range(shape.Outline(i).PointCount()))]
+                    for i in range(shape.OutlineCount())]
+        if item.GetClass() not in ("PCB_SHAPE", "FP_SHAPE"):
+            outlines = [_hull([p for o in outlines for p in o])]  # nothing fits between letters
+        fences += [(outline, layer) for outline in outlines if len(outline) > 2]
+    for outline, layer in fences:
+        _keep_off(board, outline, layer)
+    return {"exported": pcbnew.ExportSpecctraDSN(board, output), "fences": len(fences)}
+
+
+QUERIES = {f.__name__: f
+           for f in (footprint, net, statistics, placement, stitching, export_dsn)}
 
 
 def main(request):

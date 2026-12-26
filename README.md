@@ -18,7 +18,7 @@ An MCP (Model Context Protocol) server that allows LLMs to programmatically crea
 
 - Python 3.10+
 - KiCad 8, 9 or 10 (for `kicad-cli`, `pcbnew` and the libraries). The tests run against all three.
-- Java 21 or later (optional, for autorouting). [Freerouting](https://github.com/freerouting/freerouting/releases) 2.1.0 is downloaded and verified on first use.
+- Nothing more for autorouting: [Freerouting](https://github.com/freerouting/freerouting/releases) 2.6.0 is downloaded and verified on first use, as a standalone program without Java.
 - `rsvg-convert`, Inkscape or ImageMagick (optional, for images the client can look at)
 
 ## Installation
@@ -79,7 +79,7 @@ Use the Python version that has KiCad's `pcbnew` module (typically Python 3.13 o
 | `KICAD_3DMODEL_DIR` | KiCad 3D model directory | `/usr/share/kicad/3dmodels` |
 | `KICAD_MCP_LOG_LEVEL` | Log level (DEBUG, INFO, WARNING, ERROR) | `INFO` |
 | `KICAD_MCP_LOG_FILE` | Optional log file path | *(stderr only)* |
-| `FREEROUTING_JAR` | Path to Freerouting JAR file | 2.1.0, downloaded to `~/.cache/kicad-mcp/` |
+| `FREEROUTING_JAR` | A `freerouting.jar` to run with Java instead of the standalone program | 2.6.0, downloaded to `~/.cache/kicad-mcp/` |
 | `KICAD_MCP_LOCK_TIMEOUT` | Seconds an edit waits for another edit of the same file | `30` |
 | `KICAD_MCP_LOCK_DIR` | Folder for lock files; must be the same for all servers | `~/.cache/kicad-mcp/locks` |
 
@@ -212,7 +212,7 @@ Use the Python version that has KiCad's `pcbnew` module (typically Python 3.13 o
 
 - **Work from schematic to board:** `project_create`, place and connect symbols, `schematic_run_erc`, `sync_schematic_to_pcb`, move the parts (`pcb_check_placement`), `pcb_autoroute`, `pcb_fill_zones`, `pcb_run_drc`, then `pcb_export_manufacturing`.
 - **Syncing** works like KiCad's "Update PCB from Schematic": parts are matched by symbol, then by reference, and updated in place. Use `dry_run` to see the changes first. Footprints that aren't in the schematic are only listed, unless `delete_extra` is set.
-- **Autorouting** returns "success" only if nothing is left to route, otherwise "incomplete" with the open nets. Results differ from run to run, and Freerouting sometimes leaves a short track with a loose end, which DRC reports as `track_dangling`.
+- **Autorouting** returns "success" only if nothing is left to route, otherwise "incomplete" with the open nets. Text and graphics drawn in copper are kept clear, unless they have a net or lie on a pad.
 - **Fab presets** (`jlcpcb-2layer`, `jlcpcb-4layer`) are limits, not recommended values, as published by JLCPCB on 2026-12-24.
 - **BOM part numbers** for JLCPCB come from an `LCSC` field on the symbols.
 - **Old boards** can hold items that share a UUID, which edits by UUID refuse to touch. `pcb_repair_uuids` gives them their own; try its `dry_run` first. Boards from KiCad 5 or older have to be converted with `pcb_upgrade_format` before other tools can read them.
