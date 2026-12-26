@@ -10,7 +10,7 @@ import pytest
 
 from kicad_mcp import geometry, libinfo, library
 from kicad_mcp.sexp_parser import format_sexp
-from tests.conftest import needs_footprint_libs, needs_kicad_cli, needs_symbol_libs
+from tests.conftest import KICAD_CLI, needs_footprint_libs, needs_kicad_cli, needs_symbol_libs
 from tests.library_helpers import (
     FONT, library_symbol_issues, prop, row, simple_symbol, symbol, symbol_lib, table,
 )
@@ -236,7 +236,7 @@ def test_symbol_pins_match_kicad_netlist(tmp_path):
     lib_id = "Amplifier_Operational:LM358"
     sch, net = tmp_path / "t.kicad_sch", tmp_path / "t.net"
     schematic.place_symbol(str(sch), lib_id, "U1", "LM358", "", 50.8, 50.8)
-    subprocess.run(["kicad-cli", "sch", "export", "netlist", str(sch), "-o", str(net)],
+    subprocess.run([KICAD_CLI, "sch", "export", "netlist", str(sch), "-o", str(net)],
                    check=True, capture_output=True)
     pins = parse_file(str(net)).find("libparts").find("libpart").find("pins").find_all("pin")
     kicad = sorted(tuple(str(p.find_value(t)) for t in ("num", "name", "type")) for p in pins)

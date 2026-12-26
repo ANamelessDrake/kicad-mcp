@@ -17,7 +17,7 @@ An MCP (Model Context Protocol) server that allows LLMs to programmatically crea
 ## Requirements
 
 - Python 3.10+
-- KiCad 8, 9 or 10 (for `kicad-cli`, `pcbnew` and the libraries). The tests run against all three.
+- KiCad 8, 9 or 10 (for `kicad-cli`, `pcbnew` and the libraries). The tests run against all three. On Windows and macOS it is found where its installer puts it.
 - Nothing more for autorouting: [Freerouting](https://github.com/freerouting/freerouting/releases) 2.6.0 is downloaded and verified on first use, as a standalone program without Java.
 - `rsvg-convert`, Inkscape or ImageMagick (optional, for images the client can look at)
 
@@ -45,7 +45,7 @@ With optional log file:
 KICAD_MCP_LOG_LEVEL=DEBUG KICAD_MCP_LOG_FILE=/tmp/kicad-mcp.log python3.13 -m kicad_mcp.server
 ```
 
-Use the Python that has KiCad's `pcbnew` module, typically 3.13 with KiCad 8. Autorouting, zone filling and several board queries need it. The server communicates over stdio (MCP protocol) and logs to stderr.
+Autorouting, zone filling and several board queries use KiCad's `pcbnew` module, which the server looks for in the Python it runs in, then in the system's `python3`. On Windows and macOS it uses the Python inside KiCad, so the server itself can run in any Python. The server communicates over stdio (MCP protocol) and logs to stderr.
 
 ## Usage with Claude Code
 
@@ -58,25 +58,22 @@ Add to your project's `.mcp.json` or `~/.claude.json`:
       "command": "python3.13",
       "args": ["-m", "kicad_mcp.server"],
       "env": {
-        "PYTHONPATH": "/path/to/kicad-mcp/src",
-        "KICAD_SYMBOL_DIR": "/usr/share/kicad/symbols",
-        "KICAD_FOOTPRINT_DIR": "/usr/share/kicad/footprints",
-        "KICAD_3DMODEL_DIR": "/usr/share/kicad/3dmodels"
+        "PYTHONPATH": "/path/to/kicad-mcp/src"
       }
     }
   }
 }
 ```
 
-Use the Python version that has KiCad's `pcbnew` module (typically Python 3.13 on Fedora with KiCad 8). Update the `PYTHONPATH` to point to where you cloned this repo.
+Update the `PYTHONPATH` to point to where you cloned this repo.
 
 ## Environment Variables
 
 | Variable | Description | Default |
 |---|---|---|
-| `KICAD_SYMBOL_DIR` | KiCad symbol library directory (falls back to the installed version's own variable, e.g. `KICAD8_SYMBOL_DIR`) | `/usr/share/kicad/symbols` |
-| `KICAD_FOOTPRINT_DIR` | KiCad footprint library directory (falls back to the installed version's own variable, e.g. `KICAD8_FOOTPRINT_DIR`) | `/usr/share/kicad/footprints` |
-| `KICAD_3DMODEL_DIR` | KiCad 3D model directory | `/usr/share/kicad/3dmodels` |
+| `KICAD_SYMBOL_DIR` | KiCad symbol library directory (falls back to the installed version's own variable, e.g. `KICAD8_SYMBOL_DIR`) | the installed KiCad's, e.g. `/usr/share/kicad/symbols` |
+| `KICAD_FOOTPRINT_DIR` | KiCad footprint library directory (falls back to the installed version's own variable, e.g. `KICAD8_FOOTPRINT_DIR`) | the installed KiCad's, e.g. `/usr/share/kicad/footprints` |
+| `KICAD_3DMODEL_DIR` | KiCad 3D model directory | the installed KiCad's, e.g. `/usr/share/kicad/3dmodels` |
 | `KICAD_MCP_LOG_LEVEL` | Log level (DEBUG, INFO, WARNING, ERROR) | `INFO` |
 | `KICAD_MCP_LOG_FILE` | Optional log file path | *(stderr only)* |
 | `FREEROUTING_JAR` | A `freerouting.jar` to run with Java instead of the standalone program | 2.6.0, downloaded to `~/.cache/kicad-mcp/` |
@@ -247,6 +244,7 @@ src/kicad_mcp/
   library.py, libtables.py, libinfo.py  # symbol and footprint libraries
   cli.py, checks.py, render.py, bom.py  # kicad-cli and pcbnew, ERC and DRC, images, BOM
   jlcpcb.py                       # JLCPCB parts search (public API)
+  install.py                      # where KiCad is on Windows and macOS
 ```
 
 The server works by directly reading and writing KiCad's S-expression files. A custom parser (`sexp_parser.py`) handles lossless round-trip parsing: it preserves quoting, escapes, number spelling, token ordering and structure, and writes files with KiCad 8's own layout, so a file saved by KiCad comes back byte-for-byte identical apart from the elements that were changed. Writes go to a temporary file that is atomically renamed over the original. An edit that changes several files (a new sheet, annotating or renaming across sheets) prepares all of them first, and if one cannot be saved the others get their old content back.

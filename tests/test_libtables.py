@@ -171,8 +171,8 @@ def test_builtin_variables_without_environment(env, monkeypatch):
     monkeypatch.setenv("KICAD_SYMBOL_DIR", str(env.installed))
     for name in ("KICAD8_SYMBOL_DIR", "KICAD7_SYMBOL_DIR"):
         assert libtables.expand_path(f"${{{name}}}/x") == f"{env.installed}/x"
-    assert libtables.expand_path("${KICAD8_3RD_PARTY}/x").replace("\\", "/").endswith(
-        f"/kicad/{libtables.kicad_version()}/3rdparty/x")
+    third_party = libtables.expand_path("${KICAD8_3RD_PARTY}/x").replace("\\", "/").lower()
+    assert third_party.endswith(f"/kicad/{libtables.kicad_version()}/3rdparty/x")
     assert libtables.expand_path("${UNKNOWN_THING}/x") == "${UNKNOWN_THING}/x"
 
 

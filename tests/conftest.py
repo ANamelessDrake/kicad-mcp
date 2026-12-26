@@ -1,12 +1,11 @@
 """Shared test fixtures and skip markers."""
 
 import os
-import shutil
 import sys
 
 import pytest
 
-from kicad_mcp import cli, library, libtables, render
+from kicad_mcp import cli, install, library, libtables, render
 
 needs_symbol_libs = pytest.mark.skipif(
     not (library.symbol_dir() / "Device.kicad_sym").exists(),
@@ -17,7 +16,7 @@ needs_footprint_libs = pytest.mark.skipif(
     reason="KiCad footprint libraries not installed",
 )
 needs_kicad_cli = pytest.mark.skipif(
-    shutil.which("kicad-cli") is None, reason="kicad-cli not installed"
+    install.find_cli() is None, reason="kicad-cli not installed"
 )
 needs_pcbnew = pytest.mark.skipif(
     cli._find_pcbnew_python() is None, reason="pcbnew Python module not installed"
@@ -26,7 +25,7 @@ needs_svg_converter = pytest.mark.skipif(
     render.find_converter() is None, reason="no SVG to PNG converter installed"
 )
 
-
+KICAD_CLI = install.find_cli() or "kicad-cli"
 KICAD_MAJOR = int(libtables.kicad_version().split(".")[0])
 
 needs_unix = pytest.mark.skipif(

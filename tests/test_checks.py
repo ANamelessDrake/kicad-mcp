@@ -9,7 +9,7 @@ import pytest
 
 from kicad_mcp import checks, cli, pcb, schematic, server
 from kicad_mcp.types import Point
-from tests.conftest import KICAD_MAJOR, needs_footprint_libs, needs_kicad_cli, needs_symbol_libs
+from tests.conftest import KICAD_CLI, KICAD_MAJOR, needs_footprint_libs, needs_kicad_cli, needs_symbol_libs
 
 SHEET = """
 	(sheet (at 100 40) (size 20 20)
@@ -40,7 +40,7 @@ def two_sheets(tmp_path):
 
 def _raw_erc(path):
     report = path.with_suffix(".json")
-    subprocess.run(["kicad-cli", "sch", "erc", "--format", "json", "--severity-all",
+    subprocess.run([KICAD_CLI, "sch", "erc", "--format", "json", "--severity-all",
                     "-o", str(report), str(path)], check=True, capture_output=True)
     return json.loads(report.read_text())
 
@@ -55,7 +55,7 @@ def test_erc_locations_match_kicads_text_report(two_sheets):
     """The text report has the right units, unlike the JSON of KiCad 8."""
     violations = cli.run_erc(str(two_sheets))
     text = two_sheets.with_suffix(".rpt")
-    subprocess.run(["kicad-cli", "sch", "erc", "--format", "report", "--severity-all",
+    subprocess.run([KICAD_CLI, "sch", "erc", "--format", "report", "--severity-all",
                     "-o", str(text), str(two_sheets)], check=True, capture_output=True)
     expected = sorted((float(x), float(y)) for x, y in
                       re.findall(r"@\(([-\d.]+) mm, ([-\d.]+) mm\)", text.read_text()))
