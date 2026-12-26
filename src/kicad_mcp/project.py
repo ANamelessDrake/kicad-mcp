@@ -8,13 +8,14 @@ from __future__ import annotations
 
 import functools
 import json
+import shutil
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, TypeVar
 
 from . import validate
 from .guard import atomic_write_text, file_lock
-from .sexp_parser import SexpList, SexpParseError, parse
+from .sexp_parser import SexpList, SexpParseError, parse, write_file
 
 _F = TypeVar("_F", bound=Callable[..., Any])
 
@@ -307,6 +308,25 @@ def get_custom_rules(path: str) -> dict:
         raise ValueError(f"{target} is not valid: {e}") from e
     return {"path": str(target), "exists": True, "text": text,
             "rules": [_describe_rule(node) for node in nodes]}
+
+
+def has_custom_rules(path: str) -> bool:
+    """Whether the project has custom DRC rules. A file that can't be read counts."""
+    target = project_path(path).with_suffix(".kicad_dru")
+    return target.exists() and "(rule" in _without_comments(target.read_text(encoding="utf-8"))
+
+
+def copy_with_settings(file_path: str, root: SexpList, folder: Path) -> Path:
+    """Write a board's tree into a new folder with its project's settings beside it."""
+    folder.mkdir()
+    source = Path(file_path)
+    for sibling in (source.with_suffix(".kicad_pro"), source.with_suffix(".kicad_dru"),
+                    source.parent / "fp-lib-table"):
+        if sibling.exists():
+            shutil.copy2(sibling, folder / sibling.name)
+    target = folder / source.name
+    write_file(str(target), root)
+    return target
 
 
 def _without_comments(text: str) -> str:

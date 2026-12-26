@@ -12,8 +12,8 @@ from pathlib import Path
 from typing import Any
 
 from . import board_items, bom, checks, netlist
-from .guard import BOARD, SCHEMATIC, atomic_write_texts, check_path, edits
-from .sexp_parser import parse
+from .guard import BOARD, SCHEMATIC, atomic_write_texts, check_content, check_path, edits
+from .sexp_parser import is_old_board, parse, parse_file
 
 # Seconds. Generous, because dense boards take minutes on slow machines; the
 # limits only exist so that a hung process does not block the server forever.
@@ -537,6 +537,24 @@ def _edit_with_pcbnew(
             results = {project: saved_project, path: saved}
         atomic_write_texts((p, new.read_text(encoding="utf-8")) for p, new in results.items())
     return out
+
+
+@edits(BOARD, via_pcbnew=True)
+def upgrade_board(file_path: str) -> dict:
+    """Convert a board of KiCad 5 or older to the installed KiCad's format, using pcbnew."""
+    root = parse_file(file_path)
+    check_content(file_path, root.tag)
+    version = str(root.find_value("version"))
+    footprints = len(root.find_all("module")) + len(root.find_all("footprint"))
+    result = {"converted": False, "from_version": version, "to_version": version,
+              "footprints": footprints}
+    if not is_old_board(root):
+        return result
+    _edit_with_pcbnew(file_path, "", timeout=PCBNEW_TIMEOUT)
+    new = parse_file(file_path)
+    return {"converted": True, "from_version": version,
+            "to_version": str(new.find_value("version")),
+            "footprints": len(new.find_all("footprint"))}
 
 
 @edits(BOARD, via_pcbnew=True)

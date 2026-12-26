@@ -1198,6 +1198,24 @@ def pcb_repair_uuids(file_path: str, dry_run: bool = False) -> dict:
 
 
 @mcp.tool()
+def pcb_upgrade_format(file_path: str) -> dict:
+    """Convert a board saved by KiCad 5 or older to the installed KiCad's format.
+
+    The other board tools can't read such boards. KiCad itself loads and saves
+    the board, and moves its net classes and design rules to the .kicad_pro.
+    KiCad 5 can't open the result, so keep a copy of the original.
+
+    Args:
+        file_path: Path to the .kicad_pcb file.
+
+    Returns {converted, from_version, to_version, footprints}. converted is
+    False, and nothing is written, if the format is not that old.
+    """
+    logger.info("pcb_upgrade_format: %s", file_path)
+    return cli.upgrade_board(file_path)
+
+
+@mcp.tool()
 def pcb_place_footprint(
     file_path: str,
     footprint_lib: str,
@@ -2093,7 +2111,8 @@ def pcb_add_stitching_vias(
     Vias go where the filled zone overlaps filled copper of the same net on at
     least one other layer. They keep the board's and net classes' clearance to
     other nets, holes and the board edge, and stay off pads and out of rule areas
-    that bar vias. Rules in a .kicad_dru file are not considered. Fill zones first
+    that bar vias. If the project has custom rules (.kicad_dru), DRC then checks the
+    vias on a copy and those that break a rule are left out. Fill zones first
     (pcb_fill_zones). Afterwards refill them, since zones of other nets on layers
     in between have to make room, and run DRC. Running it again adds nothing where
     vias already are.
@@ -2754,6 +2773,8 @@ def search_jlcpcb_parts(
     category: str | None = None,
     in_stock: bool = True,
     limit: int = 30,
+    package: str | None = None,
+    library_type: str | None = None,
 ) -> dict:
     """Search JLCPCB parts catalog. No authentication needed.
 
@@ -2767,17 +2788,21 @@ def search_jlcpcb_parts(
             subcategory name (e.g., "Buzzers"). An unknown category is an error.
         in_stock: Only show in-stock parts (default True).
         limit: Max results (default 30). The service gives at most 100.
+        package: Only this package, by JLCPCB's exact name and case (e.g.,
+            "0603", "SOT-23-5"), as results show it.
+        library_type: "basic" or "preferred" for only those parts.
 
     Returns {parts: [...], count, truncated}, most stocked first. Each part has
     lcsc (number without the "C"), mfr (manufacturer part number), package,
     description, stock, category, subcategory, is_basic and is_preferred (no
     extra assembly fee for basic parts), and price: [{min_qty, max_qty, price}]
-    in USD each. truncated means more parts may exist: narrow the query.
+    in USD each. truncated means more parts may exist: narrow the
+    search with package, library_type or more words.
 
     Fails with a clear message when the service is unreachable or changed.
     """
     logger.info("search_jlcpcb_parts: %s", query)
-    result = jlcpcb.search(query, category, in_stock, limit)
+    result = jlcpcb.search(query, category, in_stock, limit, package, library_type)
     return {
         "parts": [asdict(p) for p in result.parts],
         "count": len(result.parts),

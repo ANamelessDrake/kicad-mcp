@@ -6,12 +6,16 @@ what it is given is wrong.
 
 from __future__ import annotations
 
+import copy
 import math
+import tempfile
+from collections import Counter
 from collections.abc import Mapping, Sequence
+from pathlib import Path
 from typing import Any
 
 from . import board_items as items
-from . import board_outline, board_queries, geometry, pcb, validate
+from . import board_outline, board_queries, cli, geometry, pcb, project, validate
 from .guard import BOARD, edits
 from .sexp_parser import (
     QuotedString,
@@ -23,6 +27,9 @@ from .sexp_parser import (
 )
 
 Points = Sequence[Sequence[float]]
+
+_DRC_LIMIT = 199  # violations of one kind that KiCad reports at most
+_MAX_DRC_ROUNDS = 12
 
 
 # ── Many items in one go ────────────────────────────────────────────────────
@@ -473,6 +480,52 @@ def add_board_cutouts(file_path: str, cutouts: Sequence[Mapping[str, Any]]) -> l
 # ── Stitching vias ──────────────────────────────────────────────────────────
 
 
+def _within_custom_rules(
+    file_path: str, root: SexpList, net: str, spots: list, size: float, drill: float,
+) -> list:
+    """The spots where KiCad's DRC accepts a via, tried out on a copy of the board.
+
+    If two vias break a rule only together, one of them stays. DRC stops
+    counting at 199 violations of a kind, so it runs until it finds no more.
+    """
+    for _ in range(_MAX_DRC_ROUNDS):
+        bad = _rejected(file_path, root, net, spots, size, drill)
+        if not bad:
+            return spots
+        spots = [spot for i, spot in enumerate(spots) if i not in bad]
+        if not spots:
+            return []
+    raise ValueError("Too many vias break the project's custom rules to sort out which can stay. "
+                     "Use a larger spacing.")
+
+
+def _rejected(
+    file_path: str, root: SexpList, net: str, spots: list, size: float, drill: float,
+) -> set[int]:
+    """Indexes of spots whose via DRC finds fault with; of two in conflict, only one."""
+    root = copy.deepcopy(root)
+    index = {pcb._add_via_to_root(root, net, x, y, size, drill): i
+             for i, (x, y) in enumerate(spots)}
+    with tempfile.TemporaryDirectory(prefix="kicad_mcp_") as tmp:
+        trial = str(project.copy_with_settings(file_path, root, Path(tmp) / "trial"))
+        cli.fill_zones(trial)  # zones of other nets make room for the vias
+        violations = [v for v in cli.run_drc(trial)
+                      if v.category == "violation" and v.severity != "exclusion"]
+    bad: set[int] = set()
+    for violation in violations:
+        vias = [index[i.uuid] for i in violation.items if i.uuid in index]
+        if vias and not bad.intersection(vias):
+            bad.add(max(vias))
+    counts = Counter(v.type for v in violations)
+    full = [kind for kind, n in counts.items() if n >= _DRC_LIMIT]
+    if full and not bad:
+        raise ValueError(
+            f"The board already has {_DRC_LIMIT} or more DRC violations of the kind "
+            f"{', '.join(full)}, where KiCad stops counting, so the vias can't be checked against "
+            "the custom rules. Fix those first.")
+    return bad
+
+
 @edits(BOARD)
 def add_stitching_vias(
     file_path: str, zone_uuid: str, spacing: float = 5.0, size: float = 0.6, drill: float = 0.3,
@@ -503,6 +556,11 @@ def add_stitching_vias(
         raise ValueError("Below this board's design rules: " + ", ".join(
             f"{name} must be at least {value} mm" for name, value in low.items()) + ".")
     spots, skipped = found["spots"], found["skipped"]
+    if spots and len(spots) <= max_vias and project.has_custom_rules(file_path):
+        allowed = _within_custom_rules(file_path, root, found["net"], spots, size, drill)
+        if len(allowed) < len(spots):
+            skipped["rejected by DRC, with the custom rules"] = len(spots) - len(allowed)
+        spots = allowed
     if not spots:
         raise ValueError(f"No via fits. Grid points were rejected for these reasons: {skipped}.")
     if len(spots) > max_vias:

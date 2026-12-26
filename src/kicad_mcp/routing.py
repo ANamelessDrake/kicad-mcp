@@ -6,7 +6,6 @@ import copy
 import json
 import logging
 import math
-import shutil
 import tempfile
 from collections import Counter
 from collections.abc import Callable
@@ -15,6 +14,7 @@ from pathlib import Path
 from . import cli, freerouting, geometry, pcb, sync, validate
 from .board_items import flag, item_uuid, xy
 from .guard import BOARD, atomic_write_text, edits
+from .project import copy_with_settings
 from .sexp_parser import SexpList, load_design, parse_file, write_file
 
 logger = logging.getLogger("kicad_mcp")
@@ -84,7 +84,7 @@ def _autoroute_freerouting(
     """
     root = load_design(file_path, BOARD)
     with tempfile.TemporaryDirectory(prefix="kicad_mcp_") as tmp_dir:
-        before = _connectivity(_project_copy(file_path, root, Path(tmp_dir) / "before"))
+        before = _connectivity(copy_with_settings(file_path, root, Path(tmp_dir) / "before"))
         ignored = {net for net, name in before["classes"].items()
                    if name in (ignore_net_classes or ())}
         names = _net_names(root)
@@ -97,7 +97,7 @@ def _autoroute_freerouting(
         work.children = [c for c in work.children if not _is_copper_zone(c)]
         for item in filter(stays, _tracks(work)):
             _lock(item)
-        work_path = _project_copy(file_path, work, Path(tmp_dir) / "work")
+        work_path = copy_with_settings(file_path, work, Path(tmp_dir) / "work")
         dsn, session = work_path.with_suffix(".dsn"), work_path.with_suffix(".ses")
         cli.export_dsn(str(work_path), str(dsn))
         run = freerouting.route(str(dsn), str(session), freerouting_jar, timeout, max_passes,
@@ -106,7 +106,7 @@ def _autoroute_freerouting(
         if run.routed:
             cli.import_ses(str(work_path), str(session))
             _take_over_tracks(routed, parse_file(str(work_path)), stays)
-        final = _project_copy(file_path, routed, Path(tmp_dir) / "after")
+        final = copy_with_settings(file_path, routed, Path(tmp_dir) / "after")
         after = _connectivity(final, save_filled=True)
         missing = _missing_connections(final) if after["unrouted"] else []
         if refill_zones:
@@ -243,19 +243,6 @@ def _length(track: SexpList) -> float:
 
 
 # ── Connections ─────────────────────────────────────────────────────────────
-
-
-def _project_copy(file_path: str, root: SexpList, folder: Path) -> Path:
-    """Write root into folder with the project's settings beside it."""
-    folder.mkdir()
-    source = Path(file_path)
-    for sibling in (source.with_suffix(".kicad_pro"), source.with_suffix(".kicad_dru"),
-                    source.parent / "fp-lib-table"):
-        if sibling.exists():
-            shutil.copy2(sibling, folder / sibling.name)
-    target = folder / source.name
-    write_file(str(target), root)
-    return target
 
 
 def _connectivity(board: Path, save_filled: bool = False) -> dict:

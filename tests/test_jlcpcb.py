@@ -173,3 +173,15 @@ def test_server_errors_are_retried_once(api):
     api.failures = [http_error(503), http_error(500)]
     with pytest.raises(jlcpcb.JlcpcbError, match="HTTP 500"):
         jlcpcb.search_parts("10k")
+
+
+def test_package_and_library_type_are_applied_by_the_service(api):
+    """Filtering here instead would only see the first 100 parts."""
+    api.components = [RESISTOR]
+    server.search_jlcpcb_parts("10k", "resistors", package=" 0603 ", library_type="basic")
+    assert api.requests[-1][1] == {
+        "search": "10k resistor", "in_stock": "true", "package": "0603", "is_basic": "true"}
+    server.search_jlcpcb_parts("10k", library_type="preferred")
+    assert api.requests[-1][1] == {"search": "10k", "in_stock": "true", "is_preferred": "true"}
+    with pytest.raises(ValueError, match="basic, preferred"):
+        server.search_jlcpcb_parts("10k", library_type="extended")

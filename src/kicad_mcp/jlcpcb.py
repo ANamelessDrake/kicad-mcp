@@ -32,6 +32,8 @@ _RETRY_DELAY_S = 1.0
 # The API returns at most this many parts and has no paging.
 API_MAX_PARTS = 100
 
+LIBRARY_TYPES = ("basic", "preferred")
+
 
 class JlcpcbError(RuntimeError):
     """The JLCPCB parts service could not be reached or gave an unusable answer."""
@@ -192,10 +194,15 @@ def _components(search: str, in_stock: bool, **extra: str) -> list[dict]:
     return _api_list("components/list.json", "components", params)
 
 
-def _fetch(query: str, category: str | None, in_stock: bool) -> tuple[list[dict], bool]:
-    """Raw parts for a query and category, and whether the API cut its answer."""
+def _fetch(
+    query: str, category: str | None, in_stock: bool, filters: dict[str, str]
+) -> tuple[list[dict], bool]:
+    """Raw parts for a query and category, and whether the API cut its answer.
+
+    filters: further API parameters, applied before it cuts.
+    """
     if not category or not category.strip():
-        found = _components(query, in_stock)
+        found = _components(query, in_stock, **filters)
         return found, len(found) >= API_MAX_PARTS
 
     part_type = _PART_TYPES.get(_singular(category))
@@ -203,38 +210,47 @@ def _fetch(query: str, category: str | None, in_stock: bool) -> tuple[list[dict]
         words = query
         if part_type.search and part_type.search not in query.lower():
             words = f"{query} {part_type.search}".strip()
-        found = _components(words, in_stock)
+        found = _components(words, in_stock, **filters)
         pattern = re.compile(part_type.pattern, re.IGNORECASE)
         matching = [p for p in found if pattern.search(_category_text(p))]
         return matching, len(found) >= API_MAX_PARTS
 
     wanted = category.strip().lower()
     if wanted in (name.lower() for name in _category_names()):
-        found = _components(query, in_stock)
+        found = _components(query, in_stock, **filters)
         matching = [p for p in found if str(p.get("category") or "").lower() == wanted]
         return matching, len(found) >= API_MAX_PARTS
 
     # Subcategories can't be listed, but the API filters on an exact name
     subcategory = category.strip()
-    found = _components(query, in_stock, subcategory_name=subcategory)
+    found = _components(query, in_stock, subcategory_name=subcategory, **filters)
     if not found and not _components("", False, subcategory_name=subcategory):
         raise _unknown_category(category)
     return found, len(found) >= API_MAX_PARTS
 
 
 def search(
-    query: str, category: str | None = None, in_stock: bool = True, limit: int = 30
+    query: str, category: str | None = None, in_stock: bool = True, limit: int = 30,
+    package: str | None = None, library_type: str | None = None,
 ) -> SearchResult:
     """Search JLCPCB parts by keywords, most stocked first.
 
     category is a common part type ("resistors", "MOSFETs"), a category name
-    from list_categories, or an exact subcategory name.
+    from list_categories, or an exact subcategory name. package is JLCPCB's
+    exact name ("0603", "SOT-23-5"); library_type is "basic" or "preferred".
+    The service applies these two before it cuts its answer to 100 parts.
 
     Raises ValueError for an unknown category or bad limit and JlcpcbError
     when the service fails.
     """
     limit = validate.count(limit, "limit")
-    found, cut = _fetch(query, category, in_stock)
+    filters = {"package": package.strip()} if package and package.strip() else {}
+    if library_type is not None:
+        if library_type not in LIBRARY_TYPES:
+            raise ValueError(f"library_type must be one of {', '.join(LIBRARY_TYPES)}, "
+                             f"not {library_type!r}.")
+        filters[f"is_{library_type}"] = "true"
+    found, cut = _fetch(query, category, in_stock, filters)
     if in_stock:
         found = [p for p in found if _to_int(p.get("stock")) > 0]
     return SearchResult([_parse_part(p) for p in found[:limit]], cut or len(found) > limit)

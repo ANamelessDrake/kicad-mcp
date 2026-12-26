@@ -83,7 +83,7 @@ Use the Python version that has KiCad's `pcbnew` module (typically Python 3.13 o
 | `KICAD_MCP_LOCK_TIMEOUT` | Seconds an edit waits for another edit of the same file | `30` |
 | `KICAD_MCP_LOCK_DIR` | Folder for lock files; must be the same for all servers | `~/.cache/kicad-mcp/locks` |
 
-## Tools (106)
+## Tools (107)
 
 ### Schematic (42)
 | Tool | Description |
@@ -131,13 +131,14 @@ Use the Python version that has KiCad's `pcbnew` module (typically Python 3.13 o
 | `schematic_export_pdf` | Export a schematic as a PDF with one page per sheet |
 | `schematic_export_bom` | Export a bill of materials (CSV) from a schematic, all sheets included |
 
-### PCB (44)
+### PCB (45)
 | Tool | Description |
 |---|---|
 | `pcb_read` | Read a .kicad_pcb file: all of it, or the items that match every filter given |
 | `pcb_list_footprints` | List the footprints on a board, one short entry each, without their pads |
 | `pcb_list_nets` | List a board's nets with how much copper each has |
 | `pcb_repair_uuids` | Give items that share a UUID their own |
+| `pcb_upgrade_format` | Convert a board saved by KiCad 5 or older to the installed KiCad's format |
 | `pcb_place_footprint` | Place a footprint on the PCB |
 | `pcb_move_footprint` | Move an existing footprint to a new position |
 | `pcb_add_trace` | Add copper trace segments between points |
@@ -214,7 +215,7 @@ Use the Python version that has KiCad's `pcbnew` module (typically Python 3.13 o
 - **Autorouting** returns "success" only if nothing is left to route, otherwise "incomplete" with the open nets. Results differ from run to run, and Freerouting sometimes leaves a short track with a loose end, which DRC reports as `track_dangling`.
 - **Fab presets** (`jlcpcb-2layer`, `jlcpcb-4layer`) are limits, not recommended values, as published by JLCPCB on 2026-12-24.
 - **BOM part numbers** for JLCPCB come from an `LCSC` field on the symbols.
-- **Old boards** can hold items that share a UUID, which edits by UUID refuse to touch. `pcb_repair_uuids` gives them their own; try its `dry_run` first.
+- **Old boards** can hold items that share a UUID, which edits by UUID refuse to touch. `pcb_repair_uuids` gives them their own; try its `dry_run` first. Boards from KiCad 5 or older have to be converted with `pcb_upgrade_format` before other tools can read them.
 
 ## Several clients, and KiCad itself
 
