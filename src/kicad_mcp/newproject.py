@@ -134,8 +134,9 @@ def add_library(
                                  f"{old_uri}. Choose another name, or set replace.")
             else:
                 status = "replaced"
+        description = esc(description.replace('"', "'"))
         entry = (f'(lib (name "{esc(name)}")(type "KiCad")(uri "{esc(uri)}")(options "")'
-                 f'(descr "{esc(description.replace('"', "'"))}"))')
+                 f'(descr "{description}"))')
         if status == "replaced":
             root.children[next(i for i, c in enumerate(root.children) if c is row)] = parse(entry)
             write_file(str(table), root)
