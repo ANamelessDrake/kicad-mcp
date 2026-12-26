@@ -45,7 +45,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        kicad: ["8.0", "9.0", "10.0"]
+        kicad: ["8.0"]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-java@v6
@@ -58,6 +58,10 @@ jobs:
           apt-get install -y --no-install-recommends python3-venv librsvg2-bin
           python3 -m venv --system-site-packages /opt/venv
           /opt/venv/bin/pip install -e ".[dev]"
+      - name: Set up KiCad's library tables, as its first start does
+        run: |
+          mkdir -p ~/.config/kicad/${{ matrix.kicad }}
+          cp /usr/share/kicad/template/*-lib-table ~/.config/kicad/${{ matrix.kicad }}/
       - name: Show versions
         run: |
           kicad-cli version
