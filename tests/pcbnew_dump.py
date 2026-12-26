@@ -16,7 +16,7 @@ uid = lambda item: item.m_Uuid.AsString()
 out = {"traces": {}, "vias": {}, "zones": {}, "pads": [], "footprints": [], "groups": {}}
 for t in board.GetTracks():
     if t.GetClass() == "PCB_VIA":
-        out["vias"][uid(t)] = [at(t.GetPosition()), mm(t.GetWidth()), mm(t.GetDrillValue()),
+        out["vias"][uid(t)] = [at(t.GetPosition()), mm(t.GetFrontWidth() if hasattr(t, "GetFrontWidth") else t.GetWidth()), mm(t.GetDrillValue()),
             kinds.get(t.GetViaType(), "blind/buried"), [name(t.TopLayer()), name(t.BottomLayer())], t.GetNetname(),
             t.IsLocked()]
     else:
@@ -37,7 +37,8 @@ for f in board.GetFootprints():
 for g in board.Groups():
     out["groups"][g.GetName()] = sorted(uid(i) for i in g.GetItems())
 poly = pcbnew.SHAPE_POLY_SET()
-out["outline_ok"] = board.GetBoardPolygonOutlines(poly)
+out["outline_ok"] = (board.GetBoardPolygonOutlines(poly) if int(pcbnew.GetMajorMinorVersion().split(".")[0]) < 10
+                     else board.GetBoardPolygonOutlines(poly, False))
 out["outline_area"] = poly.Area() / 1e12
 out["outlines"] = poly.OutlineCount()
 out["cutouts"] = sum(poly.HoleCount(i) for i in range(poly.OutlineCount()))

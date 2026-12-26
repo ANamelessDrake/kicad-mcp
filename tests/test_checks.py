@@ -9,7 +9,7 @@ import pytest
 
 from kicad_mcp import checks, cli, pcb, schematic, server
 from kicad_mcp.types import Point
-from tests.conftest import needs_footprint_libs, needs_kicad_cli, needs_symbol_libs
+from tests.conftest import KICAD_MAJOR, needs_footprint_libs, needs_kicad_cli, needs_symbol_libs
 
 SHEET = """
 	(sheet (at 100 40) (size 20 20)
@@ -85,6 +85,9 @@ def test_erc_reports_type_and_sheet(two_sheets):
 def test_erc_locations_that_are_right_already_are_kept(two_sheets, version):
     """A KiCad that reports real mm must not be corrected, whatever its version."""
     wrong = _raw_erc(two_sheets)
+    if KICAD_MAJOR >= 10:  # it gets them right
+        for item in (i for s in wrong["sheets"] for v in s["violations"] for i in v["items"]):
+            item["pos"] = {k: n / 100 for k, n in item["pos"].items()}
     right = copy.deepcopy(wrong)
     right["kicad_version"] = wrong["kicad_version"] = version
     for sheet in right["sheets"]:

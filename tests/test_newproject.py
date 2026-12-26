@@ -7,7 +7,9 @@ from pathlib import Path
 import pytest
 
 from kicad_mcp import cli, fab, libtables, newproject, pcb, project, schematic, server, sync
-from tests.conftest import needs_footprint_libs, needs_kicad_cli, needs_pcbnew, needs_symbol_libs
+from tests.conftest import (
+    KICAD_MAJOR, needs_footprint_libs, needs_kicad_cli, needs_pcbnew, needs_symbol_libs,
+)
 
 R0805 = "Resistor_SMD:R_0805_2012Metric"
 
@@ -155,7 +157,8 @@ class TestFabPreset:
     def test_drc_applies_it(self, pro):
         board = str(Path(pro).with_suffix(".kicad_pcb"))
         pcb.add_trace(board, "A", "F.Cu", 0.095, [(60, 60), (70, 60)])
-        assert "track_width" not in {v.type for v in cli.run_drc(board)}
+        if KICAD_MAJOR < 10:  # whose own limit is 0.2 mm
+            assert "track_width" not in {v.type for v in cli.run_drc(board)}
         fab.apply_preset(pro, "jlcpcb-2layer")
         assert "track_width" in {v.type for v in cli.run_drc(board)}
         fab.apply_preset(pro, "jlcpcb-4layer")
@@ -181,7 +184,7 @@ class TestReadingBack:
         cli._run_pcbnew(f"import pcbnew; pcbnew.SaveBoard({board!r}, pcbnew.NewBoard({board!r}))")
         stored = json.loads(Path(board).with_suffix(".kicad_pro").read_text())
         rules = stored["board"]["design_settings"]["rules"]
-        assert project._DESIGN_RULE_DEFAULTS == {k: rules[k] for k in project.DESIGN_RULE_KEYS}
+        assert project._default_rules() == {k: rules[k] for k in project.DESIGN_RULE_KEYS}
 
     def test_design_rules(self, pro):
         project.set_design_rules(pro, {"min_clearance": 0.15})

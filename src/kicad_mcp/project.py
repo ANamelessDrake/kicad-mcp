@@ -13,7 +13,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, TypeVar
 
-from . import validate
+from . import libtables, validate
 from .guard import atomic_write_text, file_lock
 from .sexp_parser import SexpList, SexpParseError, parse, write_file
 
@@ -262,12 +262,19 @@ _DESIGN_RULE_DEFAULTS = {
 }
 
 
+def _default_rules() -> dict:
+    """The installed KiCad's values for constraints that a project file doesn't have."""
+    if float(libtables.kicad_version()) >= 10:
+        return {**_DESIGN_RULE_DEFAULTS, "min_track_width": 0.2}
+    return _DESIGN_RULE_DEFAULTS
+
+
 def get_design_rules(path: str) -> dict:
     """Board-wide constraints in force, and which of them are KiCad's defaults."""
     _, data = _load(path)
     stored = ((data.get("board") or {}).get("design_settings") or {}).get("rules") or {}
     return {
-        "rules": {key: stored.get(key, default) for key, default in _DESIGN_RULE_DEFAULTS.items()},
+        "rules": {key: stored.get(key, default) for key, default in _default_rules().items()},
         "defaults": [key for key in _DESIGN_RULE_DEFAULTS if key not in stored],
     }
 

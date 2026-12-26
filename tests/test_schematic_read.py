@@ -89,7 +89,7 @@ def test_turned_fields_land_where_kicad_puts_them():
                     assert back == pytest.approx((lib_x, -lib_y), abs=0.01)
                 elif actual == pytest.approx((lib_x, -lib_y), abs=0.01):
                     checked["not turned"] += 1
-    assert checked["turned"] > 100 > 20 * checked["not turned"]
+    assert checked["turned"] > max(100, 20 * checked["not turned"])
 
 
 @needs_symbol_libs

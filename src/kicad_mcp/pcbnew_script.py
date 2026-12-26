@@ -54,7 +54,9 @@ def corners(outline, limit=60):
 def board_shape(board):
     """The board's area with its cutouts, or None if the outline isn't closed."""
     shape = pcbnew.SHAPE_POLY_SET()
-    return shape if board.GetBoardPolygonOutlines(shape) and shape.OutlineCount() else None
+    # KiCad 10 wants to be told whether to make up an outline if there is none
+    infer = () if int(pcbnew.GetMajorMinorVersion().split(".")[0]) < 10 else (False,)
+    return shape if board.GetBoardPolygonOutlines(shape, *infer) and shape.OutlineCount() else None
 
 
 def has_copper(zone):

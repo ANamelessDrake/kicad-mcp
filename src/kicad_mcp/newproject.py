@@ -99,7 +99,8 @@ def add_library(
             that the project can move. Others, and paths with ${VARIABLES},
             are stored as given.
         name: Nickname, by default the file name without suffix.
-        description: Text shown in KiCad's library manager.
+        description: Text shown in KiCad's library manager. Double quotes
+            become single ones: KiCad 10 can't read a table with them.
         replace: Point an existing nickname at this library instead of raising.
     """
     project_dir = libtables.find_project_dir(project.project_path(file_path))
@@ -134,7 +135,7 @@ def add_library(
             else:
                 status = "replaced"
         entry = (f'(lib (name "{esc(name)}")(type "KiCad")(uri "{esc(uri)}")(options "")'
-                 f'(descr "{esc(description)}"))')
+                 f'(descr "{esc(description.replace('"', "'"))}"))')
         if status == "replaced":
             root.children[next(i for i, c in enumerate(root.children) if c is row)] = parse(entry)
             write_file(str(table), root)

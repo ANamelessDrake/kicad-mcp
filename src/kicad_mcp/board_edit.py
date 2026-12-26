@@ -509,7 +509,7 @@ def _rejected(
     with tempfile.TemporaryDirectory(prefix="kicad_mcp_") as tmp:
         trial = str(project.copy_with_settings(file_path, root, Path(tmp) / "trial"))
         cli.fill_zones(trial)  # zones of other nets make room for the vias
-        violations = [v for v in cli.run_drc(trial)
+        violations = [v for v in cli.run_full_drc(trial)
                       if v.category == "violation" and v.severity != "exclusion"]
     bad: set[int] = set()
     for violation in violations:

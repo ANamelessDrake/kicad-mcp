@@ -129,7 +129,7 @@ def _run_kicad_cli(
     args: list[str], input_path: str, action: str, timeout: float = EXPORT_TIMEOUT,
     output_path: str | Path | None = None,
 ) -> str:
-    """Run kicad-cli on input_path and return its stdout.
+    """Run kicad-cli on input_path and return what it said.
 
     Raises if the input is missing or not the type of file this command is for
     (sch: schematic, pcb: board), if output_path is a design file, and if
@@ -156,7 +156,7 @@ def _run_kicad_cli(
         raise RuntimeError(f"{action} failed for {input_path}: {_process_output(result)}")
     if out is not None and (_mtime(out) is None or _mtime(out) == before):
         raise RuntimeError(f"{action} wrote no output to {out}: {_process_output(result)}")
-    return result.stdout
+    return f"{result.stdout}\n{result.stderr}"
 
 
 def check_output_path(path: str | Path) -> None:
@@ -170,16 +170,16 @@ def _mtime(path: Path | None) -> int | None:
 
 
 def _run_check(args: list[str], file_path: str, action: str, timeout: float) -> tuple[dict, str]:
-    """Run an ERC/DRC command. Returns (parsed JSON report, stdout)."""
+    """Run an ERC/DRC command. Returns (parsed JSON report, what kicad-cli said)."""
     with tempfile.TemporaryDirectory() as tmp:
         report = Path(tmp) / "report.json"
-        stdout = _run_kicad_cli(
+        said = _run_kicad_cli(
             [*args, "--output", str(report), "--format", "json", "--units", "mm",
              "--severity-all"],
             file_path, action, timeout, output_path=report,
         )
         try:
-            return json.loads(report.read_text(encoding="utf-8")), stdout
+            return json.loads(report.read_text(encoding="utf-8")), said
         except json.JSONDecodeError as e:
             raise RuntimeError(f"{action} wrote an unreadable report for {file_path}: {e}") from e
 
@@ -191,6 +191,12 @@ def run_erc(file_path: str, timeout: float = CHECK_TIMEOUT) -> list[checks.Viola
     """
     report, _ = _run_check(["sch", "erc"], file_path, "ERC", timeout)
     return checks.parse_erc(report, file_path)
+
+
+def run_full_drc(file_path: str, timeout: float = CHECK_TIMEOUT) -> list[checks.Violation]:
+    """Run DRC without schematic, with every error of a track instead of its first."""
+    report, _ = _run_check(["pcb", "drc", "--all-track-errors"], file_path, "DRC", timeout)
+    return checks.parse_drc(report)
 
 
 def run_drc(file_path: str, timeout: float = CHECK_TIMEOUT) -> list[checks.Violation]:
@@ -213,7 +219,7 @@ def run_drc_with_parity(
         report, _ = _run_check(args, file_path, "DRC", timeout)
         return checks.parse_drc(report), f"no schematic at {schematic}"
     try:
-        report, _ = _run_check([*args, "--schematic-parity"], file_path, "DRC", timeout)
+        report, said = _run_check([*args, "--schematic-parity"], file_path, "DRC", timeout)
     except RuntimeError as e:
         if isinstance(e.__cause__, subprocess.TimeoutExpired):
             raise
@@ -221,6 +227,9 @@ def run_drc_with_parity(
         # still be checked; if it is the board that is broken this raises.
         report, _ = _run_check(args, file_path, "DRC", timeout)
         return checks.parse_drc(report), f"comparison with {schematic} failed: {e}"
+    if "Failed to fetch schematic netlist" in said:  # KiCad 10 goes on without it
+        return checks.parse_drc(report), (
+            f"comparison with {schematic} failed: KiCad could not read a netlist from it")
     return checks.parse_drc(report), None
 
 
