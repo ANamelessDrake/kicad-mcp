@@ -1823,8 +1823,8 @@ def pcb_autoroute(
     fail; other files and read-only tools are not affected.
 
     Strategies:
-    - "freerouting" (default): Freerouting (requires pcbnew Python module and
-      Java 21 or later). Errors are reported; there is no silent fallback.
+    - "freerouting" (default): Freerouting (requires the pcbnew Python
+      module). Errors are reported; there is no silent fallback.
       "auto" is an alias.
     - "simple": rough L-shaped routing with no obstacle avoidance. Expect DRC
       errors; use it only as a starting point.
@@ -1840,8 +1840,9 @@ def pcb_autoroute(
 
     Args:
         file_path: Path to the .kicad_pcb file.
-        freerouting_jar: Path to freerouting.jar. By default FREEROUTING_JAR, or
-            else version 2.1.0, downloaded once and verified.
+        freerouting_jar: A freerouting.jar to run with Java. By default
+            FREEROUTING_JAR, or else the standalone version 2.6.0, which needs no
+            Java and is downloaded once and verified.
         timeout: Seconds Freerouting may route (default 300). When they are over,
             what it has routed so far is kept. It is killed, without changing
             the board, if it hasn't stopped 60 s later.
@@ -1851,7 +1852,8 @@ def pcb_autoroute(
         ignore_net_classes: Net classes Freerouting leaves unrouted, e.g.
             ["GND"] when pours and stitching vias connect ground. Freerouting
             doesn't see copper zones (it would treat them as obstacles), but
-            it respects rule areas.
+            it respects rule areas, except
+            to connect a pad inside one, which DRC then reports.
         keep_existing_tracks: Leave all existing tracks and vias as they are and
             only add new ones. Locked ones always stay.
         refill_zones: Refill copper zones around the new tracks and save them.

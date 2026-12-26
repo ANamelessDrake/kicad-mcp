@@ -471,9 +471,17 @@ def _keep_off(board, polygon, layer):
 
 
 def _copper_of(item, layer):
-    """The outlines of a drawing. Converting a whole layer is the one way Python has in KiCad 8."""
+    """The outlines of a drawing, 0.01 mm wider to make up for corners and rounding.
+
+    Converting a whole layer is the one way Python has in KiCad 8.
+    """
     alone, shape = pcbnew.BOARD(), pcbnew.SHAPE_POLY_SET()
-    alone.Add(item.Duplicate())
+    copy = item.Duplicate()
+    if hasattr(copy, "SetTextThickness"):
+        copy.SetTextThickness(copy.GetTextThickness() + iu(0.02))
+    elif hasattr(copy, "SetWidth"):
+        copy.SetWidth(max(copy.GetWidth(), 0) + iu(0.02))
+    alone.Add(copy)
     alone.ConvertBrdLayerToPolygonalContours(layer, shape)
     return shape
 

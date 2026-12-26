@@ -48,10 +48,6 @@ jobs:
         kicad: ["8.0", "9.0", "10.0"]
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-java@v6
-        with:
-          distribution: temurin
-          java-version: "21"
       - name: Install Python packages and an SVG converter
         run: |
           apt-get update
@@ -66,8 +62,7 @@ jobs:
         run: |
           kicad-cli version
           /opt/venv/bin/python -c "import sys, pcbnew; print(sys.version, pcbnew.GetBuildVersion())"
-          java -version
           ls /usr/share/kicad /usr/share/kicad/demos || true
       - name: Download Freerouting
-        run: /opt/venv/bin/python -c "from kicad_mcp import freerouting; print(freerouting._get_freerouting_jar())"
+        run: /opt/venv/bin/python -c "from kicad_mcp import freerouting; print(freerouting.get_program())"
       - run: /opt/venv/bin/python -m pytest -q -ra -n auto
