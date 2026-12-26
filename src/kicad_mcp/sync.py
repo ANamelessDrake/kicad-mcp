@@ -14,7 +14,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import cli, geometry, guard, layout, netlist, pcb, schematic
+from . import cli, geometry, guard, layout, libtables, netlist, pcb, schematic
 from .board_items import at_angle, flag, item_uuid, reference, xy
 from .guard import BOARD
 from .sexp_parser import QuotedString, SexpList, parse, write_file
@@ -541,6 +541,20 @@ def _set_link(fp: SexpList, tag: str, value: str) -> bool:
     return True
 
 
+def _sheet_name(fp: SexpList, comp: netlist.Component) -> str:
+    """The sheet name KiCad's own update gives a footprint.
+
+    For the root sheet it uses "Root" (in the user's language) or "/", while
+    the netlists of kicad-cli have nothing or the file name there.
+    """
+    if comp.sheet_path != "/":
+        return comp.sheet_name
+    present = fp.find_value("sheetname")
+    if present and fp.find_value("path") == comp.path:
+        return str(present)
+    return "Root" if float(libtables.kicad_version()) < 9 else "/"
+
+
 def _property_nodes(fp: SexpList, name: str) -> list[SexpList]:
     nodes = [p for p in fp.find_all("property") if len(p.children) > 2 and p.children[1] == name]
     legacy = {"Reference": "reference", "Value": "value"}.get(name)  # KiCad 7 and older
@@ -602,7 +616,7 @@ def _apply_component(fp: SexpList, comp: netlist.Component) -> dict:
                           ("exclude_from_bom", "exclude_from_bom", not comp.in_bom)):
         if _set_flag(fp, flag, on):
             changes[key] = [not on, on]
-    links = [("path", comp.path), ("sheetname", comp.sheet_name), ("sheetfile", comp.sheet_file)]
+    links = [("path", comp.path), ("sheetname", _sheet_name(fp, comp)), ("sheetfile", comp.sheet_file)]
     if any([_set_link(fp, tag, value) for tag, value in links]):
         changes["linked_to_symbol"] = True
     return changes

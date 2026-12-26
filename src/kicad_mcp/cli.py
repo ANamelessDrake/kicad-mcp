@@ -93,7 +93,7 @@ def _run_pcbnew(script: str, timeout: int = 60, memory: int = PCBNEW_MEMORY) -> 
     if not py:
         raise RuntimeError(
             "pcbnew Python module not found on any Python interpreter. "
-            "Install KiCad 8 (it bundles pcbnew with its Python)."
+            "Install KiCad 8 or later (it bundles pcbnew with its Python)."
         )
     env = {**__import__("os").environ, "DISPLAY": "", "WAYLAND_DISPLAY": ""}
     try:
@@ -138,7 +138,7 @@ def _run_kicad_cli(
     """
     cli = _find_kicad_cli()
     if not cli:
-        raise RuntimeError(f"{action} needs kicad-cli, which was not found. Install KiCad 8.")
+        raise RuntimeError(f"{action} needs kicad-cli, which was not found. Install KiCad 8 or later.")
     check_path(input_path, SCHEMATIC if args[0] == "sch" else BOARD)
 
     if output_path is not None:

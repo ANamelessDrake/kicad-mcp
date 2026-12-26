@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "kicad-mcp"
 version = "0.1.0"
-description = "MCP server for programmatic KiCad 8 schematic and PCB design"
+description = "MCP server for programmatic KiCad schematic and PCB design"
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.10"

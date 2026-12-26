@@ -8,7 +8,7 @@ import pytest
 
 from kicad_mcp import cli, layout, pcb, schematic, sync
 from kicad_mcp.board_items import item_uuid
-from kicad_mcp.sexp_parser import parse, parse_file, write_file
+from kicad_mcp.sexp_parser import QuotedString, parse, parse_file, write_file
 from tests.conftest import KICAD_MAJOR, needs_footprint_libs, needs_kicad_cli, needs_symbol_libs
 
 pytestmark = [needs_symbol_libs, needs_footprint_libs, needs_kicad_cli]
@@ -193,6 +193,16 @@ class TestUpdate:
         result = pcb.sync_from_schematic(sch, board)
         assert result["changed"] is False and result["updated_footprints"] == []
         assert (Path(board).read_bytes(), Path(board).stat().st_mtime_ns) == (before, stamp)
+
+    def test_root_sheet_name_is_the_one_of_kicads_own_update(self, design):
+        """Its window writes a name that the netlists of kicad-cli don't have."""
+        sch, board = design
+        assert _footprint(board, "R1").find_value("sheetname") == ("Root" if KICAD_MAJOR < 9 else "/")
+        root = parse_file(board)
+        for fp in root.find_all("footprint"):
+            fp.find("sheetname").children[1] = QuotedString("Wurzel")  # translated
+        write_file(board, root)
+        assert pcb.sync_from_schematic(sch, board)["changed"] is False
 
     def test_dry_run_reports_without_writing(self, design, tmp_path):
         sch, board = design

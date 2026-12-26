@@ -1,6 +1,6 @@
 # KiCad MCP Server
 
-An MCP (Model Context Protocol) server that allows LLMs to programmatically create, read, and modify KiCad 8 schematic (`.kicad_sch`) and PCB layout (`.kicad_pcb`) files.
+An MCP (Model Context Protocol) server that allows LLMs to programmatically create, read, and modify KiCad schematic (`.kicad_sch`) and PCB layout (`.kicad_pcb`) files.
 
 ## Features
 
@@ -17,7 +17,7 @@ An MCP (Model Context Protocol) server that allows LLMs to programmatically crea
 ## Requirements
 
 - Python 3.10+
-- KiCad 8 (for `kicad-cli`, `pcbnew` and the libraries)
+- KiCad 8, 9 or 10 (for `kicad-cli`, `pcbnew` and the libraries). The tests run against all three.
 - Java 21 or later (optional, for autorouting). [Freerouting](https://github.com/freerouting/freerouting/releases) 2.1.0 is downloaded and verified on first use.
 - `rsvg-convert`, Inkscape or ImageMagick (optional, for images the client can look at)
 
