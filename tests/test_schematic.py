@@ -183,7 +183,9 @@ def _netlist_pairs(sch_path, tmp_dir):
     out = os.path.join(tmp_dir, "out.net")
     cli.export_netlist(sch_path, out)
     text = open(out).read()
-    return re.findall(r'\(name "/([^"]+)"\)[^()]*(?:\(class "[^"]*"\)\s*)?\(node \(ref "[^"]+"\) \(pin "([^"]+)"', text)
+    return re.findall(
+        r'\(name "/([^"]+)"\)\s*(?:\(class "[^"]*"\)\s*)?'
+        r'\(node\s*\(ref "[^"]+"\)\s*\(pin "([^"]+)"', text)
 
 
 class TestPinTransform:

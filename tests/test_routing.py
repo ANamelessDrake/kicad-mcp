@@ -16,7 +16,7 @@ import pytest
 
 from kicad_mcp import cli, freerouting, pcb, project, routing
 from kicad_mcp.sexp_parser import parse, parse_file, write_file
-from tests.conftest import needs_footprint_libs, needs_kicad_cli, needs_pcbnew
+from tests.conftest import KICAD_MAJOR, needs_footprint_libs, needs_kicad_cli, needs_pcbnew
 
 SRC = Path(cli.__file__).parents[1]
 R0805 = "Resistor_SMD:R_0805_2012Metric"
@@ -118,6 +118,7 @@ class TestFreerouting:
         assert all(t in tracks for t in kept)
         assert len({routing._shape(t) for t in tracks}) == len(tracks)
 
+    @pytest.mark.skipif(KICAD_MAJOR >= 10, reason="KiCad 10 exports it all the same")
     def test_board_that_cannot_be_exported(self, board):
         """KiCad reports this only through a return value, which used to be ignored."""
         root = parse_file(board)

@@ -61,10 +61,7 @@ class TestConnecting:
         points(sch, ("P1", 10, 10), ("P2", 20, 10), ("P3", 15, 5), ("P4", 15, 15))
         wire(sch, (10, 10), (20, 10))
         assert "junctions_added" not in wire(sch, (15, 5), (15, 15))
-        if KICAD_MAJOR < 9:
-            assert nets(sch) == [{"P1.1", "P2.1"}, {"P3.1", "P4.1"}]
-        else:  # later versions leave parts of it unconnected or mix them up
-            assert nets(sch) != [{"P1.1", "P2.1", "P3.1", "P4.1"}]
+        assert nets(sch) == [{"P1.1", "P2.1"}, {"P3.1", "P4.1"}]
         assert len(segments(sch)) == 2
 
     def test_junction_joins_a_crossing(self, sch):
@@ -76,6 +73,7 @@ class TestConnecting:
         assert nets(sch) == [{"P1.1", "P2.1", "P3.1", "P4.1"}]
         assert schematic.add_junction(sch, 15 * G, 10 * G) == {**result, "created": False}
 
+    @pytest.mark.skipif(KICAD_MAJOR >= 9, reason="later versions treat it in other ways")
     def test_junction_dot_alone_does_not_connect(self, sch):
         """The KiCad behaviour that makes splitting the wires necessary."""
         points(sch, ("P1", 10, 10), ("P2", 20, 10), ("P3", 15, 5), ("P4", 15, 15))
@@ -84,10 +82,7 @@ class TestConnecting:
         root = parse_file(sch)
         insert_item(root, new_junction(key(15 * G, 10 * G)))
         write_file(sch, root)
-        if KICAD_MAJOR < 9:
-            assert nets(sch) == [{"P1.1", "P2.1"}, {"P3.1", "P4.1"}]
-        else:  # later versions leave parts of it unconnected or mix them up
-            assert nets(sch) != [{"P1.1", "P2.1", "P3.1", "P4.1"}]
+        assert nets(sch) == [{"P1.1", "P2.1"}, {"P3.1", "P4.1"}]
 
     def test_junction_needs_something_to_join(self, sch):
         wire(sch, (10, 10), (20, 10))
@@ -198,10 +193,7 @@ class TestDeleting:
         wire(sch, (15, 5), (15, 15))
         dot = schematic.add_junction(sch, 15 * G, 10 * G)["uuid"]
         schematic.delete_items(sch, [dot])
-        if KICAD_MAJOR < 9:
-            assert nets(sch) == [{"P1.1", "P2.1"}, {"P3.1", "P4.1"}]
-        else:  # later versions leave parts of it unconnected or mix them up
-            assert nets(sch) != [{"P1.1", "P2.1", "P3.1", "P4.1"}]
+        assert nets(sch) == [{"P1.1", "P2.1"}, {"P3.1", "P4.1"}]
 
     def test_open_ends_after_removing_a_part(self, sch):
         points(sch, ("P1", 10, 10))

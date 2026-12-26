@@ -5,7 +5,7 @@ import json
 import pytest
 
 from kicad_mcp import library, libinfo, libtables, pcb, schematic
-from tests.conftest import needs_kicad_cli
+from tests.conftest import KICAD_MAJOR, needs_kicad_cli
 from tests.library_helpers import (
     ROOT_UUID, library_symbol_issues, row, simple_symbol, symbol_lib, table,
 )
@@ -135,6 +135,8 @@ def test_resolution(env, monkeypatch, case):
 @pytest.mark.parametrize("case", CASES)
 def test_kicad_resolves_the_same_way(env, monkeypatch, case):
     """KiCad finds the expected library (and no other) in the same setup."""
+    if case == "type is case insensitive" and KICAD_MAJOR >= 10:
+        pytest.skip("it no longer is")
     expected = _apply(env, monkeypatch, case)
     if expected is None:
         # Embed a good copy from elsewhere: KiCad must fail to find the library
