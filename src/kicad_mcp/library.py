@@ -39,6 +39,11 @@ class _Entry(NamedTuple):
     offset: int = 0
 
 
+def _stamp(status: os.stat_result) -> tuple[int, int]:
+    """Tells whether a file changed. Its time alone can miss a second change right after a first."""
+    return status.st_mtime_ns, status.st_size
+
+
 # Scans the text instead of parsing it: parsing every library on each search
 # takes tens of seconds.
 _SYMBOL_INDEX_RE = re.compile(
@@ -49,7 +54,7 @@ _UNIT_SUFFIX_RE = re.compile(r"^(.*)_\d+_\d+$")
 
 
 @lru_cache(maxsize=1024)
-def _symbol_index(path: str, _mtime_ns: int) -> tuple[_Entry, ...]:
+def _symbol_index(path: str, _stamp: tuple[int, int]) -> tuple[_Entry, ...]:
     """Top-level symbols in a .kicad_sym file.
 
     Unit sub-symbols ("NAME_1_1") are dropped when their parent NAME is in the
@@ -97,7 +102,7 @@ _FOOTPRINT_TEXT_RE = re.compile(r'\((?:descr|tags)\s+(?:"((?:[^"\\]|\\.)*)"|([^\
 
 
 @lru_cache(maxsize=65536)
-def _footprint_entry(path: str, _mtime_ns: int) -> _Entry:
+def _footprint_entry(path: str, _stamp: tuple[int, int]) -> _Entry:
     with open(path, "rb") as f:
         head = f.read(_FOOTPRINT_HEAD_BYTES).decode("utf-8", errors="replace")
     words = [_unescape(quoted or bare) for quoted, bare in _FOOTPRINT_TEXT_RE.findall(head)]
@@ -107,10 +112,10 @@ def _footprint_entry(path: str, _mtime_ns: int) -> _Entry:
 def _entries(lib: Library) -> Iterable[_Entry]:
     try:
         if lib.kind == "symbol":
-            return _symbol_index(str(lib.path), lib.path.stat().st_mtime_ns)
+            return _symbol_index(str(lib.path), _stamp(lib.path.stat()))
         with os.scandir(lib.path) as files:
             return [
-                _footprint_entry(f.path, f.stat().st_mtime_ns)
+                _footprint_entry(f.path, _stamp(f.stat()))
                 for f in files if f.name.endswith(".kicad_mod")
             ]
     except OSError:
@@ -299,7 +304,7 @@ def load_symbol(
     # Only the symbols needed are parsed: the tree of one large library takes
     # 2 s and 300 MB, too much to build here or to keep in a cache.
     text = lib.path.read_text(encoding="utf-8")
-    offsets = {e.name: e.offset for e in _symbol_index(str(lib.path), lib.path.stat().st_mtime_ns)}
+    offsets = {e.name: e.offset for e in _symbol_index(str(lib.path), _stamp(lib.path.stat()))}
 
     def definition(name: str) -> SexpList | None:
         return _parse_list_at(text, offsets[name]) if name in offsets else None

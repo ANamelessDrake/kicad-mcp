@@ -19,7 +19,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from . import install
-from .sexp_parser import RawFloat, SexpList, SexpNode, SexpParseError, parse_file
+from .sexp_parser import RawFloat, SexpList, SexpNode, SexpParseError, parse
 
 _DEFAULT_VERSION = "8.0"  # assumed if KiCad can't be asked
 _KNOWN_MAJORS = (10, 9, 8)
@@ -113,11 +113,10 @@ _VERSIONED_VAR_RE = re.compile(r"KICAD\d*_(\w+)")
 
 
 @lru_cache(maxsize=8)
-def _common_vars_cached(path: str, _mtime_ns: int) -> dict[str, str]:
+def _parse_common_vars(text: str) -> dict[str, str]:
     try:
-        data = json.loads(Path(path).read_text(encoding="utf-8"))
-        user_vars = data["environment"]["vars"]
-    except (OSError, ValueError, KeyError, TypeError):
+        user_vars = json.loads(text)["environment"]["vars"]
+    except (ValueError, KeyError, TypeError):
         return {}
     if not isinstance(user_vars, dict):  # null when none are configured
         return {}
@@ -128,8 +127,8 @@ def _common_vars() -> dict[str, str]:
     """Path variables the user configured in KiCad (kicad_common.json)."""
     path = config_dir() / "kicad_common.json"
     try:
-        return _common_vars_cached(str(path), path.stat().st_mtime_ns)
-    except OSError:
+        return _parse_common_vars(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError):
         return {}
 
 
@@ -229,9 +228,10 @@ def _is_set(node: SexpList | None) -> bool:
 
 
 @lru_cache(maxsize=64)
-def _table_rows_cached(path: str, _mtime_ns: int) -> tuple[_Row, ...]:
+def _parse_table(text: str) -> tuple[_Row, ...]:
+    # Cached by content: two changes within one tick of the clock leave a file's time the same
     rows = []
-    for lib in parse_file(path).find_all("lib"):
+    for lib in parse(text).find_all("lib"):
         values = {
             tag: _atom_text(value) if (value := lib.find_value(tag)) is not None else ""
             for tag in ("name", "type", "uri", "descr")
@@ -248,7 +248,7 @@ def _table_rows(path: Path) -> tuple[_Row, ...]:
     Raises ValueError if the table exists but cannot be read.
     """
     try:
-        return _table_rows_cached(str(path), path.stat().st_mtime_ns)
+        return _parse_table(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return ()
     except (OSError, SexpParseError, UnicodeDecodeError) as exc:

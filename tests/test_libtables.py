@@ -1,5 +1,6 @@
 """Tests for library table resolution, checked against KiCad where possible."""
 
+import os
 import json
 
 import pytest
@@ -164,6 +165,27 @@ def test_installed_directory_is_the_last_resort(env):
     assert env.pins("Stock:Part") == 1
     env.global_table(row("Stock", str(env.good), extra="(disabled)"))
     assert env.pins("Stock:Part") is None
+
+
+def test_changes_that_leave_the_file_time_alone_are_seen(env):
+    """Windows gives two changes in quick succession the same time."""
+    files = {env.config / "sym-lib-table": lambda i: env.global_table(row("Lib", "${MYLIBS}/lib.kicad_sym")),
+             env.config / "kicad_common.json": lambda i: env.variables(
+                 MYLIBS=str((env.good, env.other)[i].parent)),
+             env.good: lambda i: env.good.write_text(symbol_lib(simple_symbol(pins=1 + 3 * i)))}
+
+    def write(i):
+        for path, change in files.items():
+            change(i)
+            os.utime(path, (1e9, 1e9))
+
+    write(0)
+    assert env.pins() == 1
+    write(1)
+    assert env.pins() == 2
+    env.global_table(row("Lib", str(env.good)))
+    os.utime(env.config / "sym-lib-table", (1e9, 1e9))
+    assert env.pins() == 4
 
 
 def test_builtin_variables_without_environment(env, monkeypatch):
