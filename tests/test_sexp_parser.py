@@ -15,6 +15,7 @@ from kicad_mcp.sexp_parser import (
     parse,
     write_file,
 )
+from tests.conftest import needs_unix
 
 
 class TestParse:
@@ -308,6 +309,7 @@ class TestParserStructure:
 
 
 class TestWriteFile:
+    @needs_unix
     def test_atomic_write_preserves_mode_and_leaves_no_temp(self, tmp_path):
         path = tmp_path / "board.kicad_pcb"
         path.write_text("(kicad_pcb (old 1))\n")

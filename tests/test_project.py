@@ -8,6 +8,7 @@ import tempfile
 import pytest
 
 from kicad_mcp import project
+from tests.conftest import needs_unix
 
 PRO = {
     "board": {"design_settings": {"rules": {"min_clearance": 0.0}}},
@@ -89,6 +90,7 @@ class TestCustomRules:
         with pytest.raises(ValueError):
             project.set_custom_rules(pro_path, '(rule "x" (condition "A.Type == \'Pad\'")')
 
+    @needs_unix
     def test_keeps_existing_file_mode(self, pro_path):
         os.chmod(pro_path, 0o644)
         project.set_net_class(pro_path, "Power", ["/VBAT"])

@@ -88,7 +88,7 @@ def _apply(env, monkeypatch, case):
         env.project_table(row("Lib", good, type_="Kicad"))
         return 1
     if case == "unquoted":
-        env.project_table(f"(lib (name Lib)(type KiCad)(uri {good})(options \"\")(descr \"\"))")
+        env.project_table(f"(lib (name Lib)(type KiCad)(uri {env.good.as_posix()})(options \"\")(descr \"\"))")
         return 1
     if case == "user variable":
         env.variables(MYLIBS=str(env.good.parent))
@@ -166,7 +166,8 @@ def test_builtin_variables_without_environment(env, monkeypatch):
     monkeypatch.setenv("KICAD_SYMBOL_DIR", str(env.installed))
     for name in ("KICAD8_SYMBOL_DIR", "KICAD7_SYMBOL_DIR"):
         assert libtables.expand_path(f"${{{name}}}/x") == f"{env.installed}/x"
-    assert libtables.expand_path("${KICAD8_3RD_PARTY}/x").endswith("/kicad/8.0/3rdparty/x")
+    assert libtables.expand_path("${KICAD8_3RD_PARTY}/x").replace("\\", "/").endswith(
+        "/kicad/8.0/3rdparty/x")
     assert libtables.expand_path("${UNKNOWN_THING}/x") == "${UNKNOWN_THING}/x"
 
 

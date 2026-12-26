@@ -2,6 +2,7 @@
 
 import os
 import shutil
+import sys
 
 import pytest
 
@@ -26,9 +27,17 @@ needs_svg_converter = pytest.mark.skipif(
 )
 
 
+needs_unix = pytest.mark.skipif(
+    sys.platform == "win32", reason="Windows has no Unix permissions, shell scripts or signals"
+)
+
+
 @pytest.fixture
 def fake_kicad_cli(tmp_path, monkeypatch):
     """Put a shell script in place of kicad-cli: fake_kicad_cli("exit 3")."""
+    if sys.platform == "win32":
+        pytest.skip("needs a Unix shell")
+
     def install(script: str) -> None:
         exe = tmp_path / "fake-kicad-cli"
         exe.write_text(f"#!/bin/sh\n{script}\n")

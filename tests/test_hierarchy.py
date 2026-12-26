@@ -69,6 +69,7 @@ class TestFindDesigns:
         (found,) = find_designs(other)
         assert (found.project, [u.path for u in found.uses]) == ("other", [f"/{SUB_UUID}"])
 
+    @needs_kicad_cli
     def test_two_projects_sharing_a_sheet(self, design, tmp_path):
         root, sub = design
         text = Path(root).read_text().replace(ROOT_UUID, "44444444" + ROOT_UUID[8:])
