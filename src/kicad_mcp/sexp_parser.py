@@ -362,6 +362,10 @@ def format_sexp(node: SexpNode) -> str:
     return "".join(out)
 
 
+# KiCad 6 development renamed (module ...) to (footprint ...) with this version
+FIRST_BOARD_VERSION = 20200826
+
+
 def parse_file(file_path: str) -> SexpList:
     """Parse a KiCad file and return the S-expression tree."""
     with open(file_path, "r", encoding="utf-8") as f:
@@ -373,7 +377,19 @@ def load_design(file_path: str, kind: guard.FileKind) -> SexpList:
     guard.check_path(file_path, kind)
     root = parse_file(file_path)
     guard.check_content(file_path, root.tag)
+    if kind is guard.BOARD and is_old_board(root):
+        raise ValueError(f"{file_path} was saved by KiCad 5 or older, whose format this server "
+                         "can't edit. Run pcb_upgrade_format first.")
     return root
+
+
+def is_old_board(root: SexpList) -> bool:
+    """Whether a board has the format of KiCad 5 or older, where footprints are "modules"."""
+    version = root.find_value("version")
+    try:
+        return int(str(version)) < FIRST_BOARD_VERSION
+    except ValueError:
+        return root.find("module") is not None
 
 
 def write_file(file_path: str, root: SexpList) -> None:

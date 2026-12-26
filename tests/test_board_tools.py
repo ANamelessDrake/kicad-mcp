@@ -548,6 +548,41 @@ def test_stitching_vias_pass_drc(poured):
 
 
 @needs_pcbnew
+@needs_kicad_cli
+def test_stitching_vias_follow_custom_rules(poured):
+    path, zone = poured
+    server.project_set_custom_rules(path, """(rule "away from SIG"
+        (condition "A.Type == 'Via' && B.NetName == 'SIG'") (constraint clearance (min 3mm)))""")
+    cli.fill_zones(path)
+    before = found_by_drc(path)
+    unruled = server.pcb_add_stitching_vias(path, zone, 5, dry_run=True)
+    result = server.pcb_add_stitching_vias(path, zone, 2.5)
+    # SIG runs along y = 20, so the rows at 17.5 and 22.5 are too close, 15 and 25 are not
+    rows = {y for x, y in result["positions"] if x < 27}
+    assert {15, 25} <= rows and not {17.5, 20, 22.5} & rows
+    assert result["skipped"]["rejected by DRC, with the custom rules"] > 10
+    assert unruled["vias"] > 10
+    cli.fill_zones(path)
+    assert found_by_drc(path) - before == Counter()
+
+
+@needs_pcbnew
+@needs_kicad_cli
+def test_stitching_keeps_one_of_two_vias_that_only_conflict_with_each_other(poured):
+    path, zone = poured
+    server.project_set_custom_rules(path, """(rule "sparse"
+        (condition "A.Type == 'Via' && B.Type == 'Via'") (constraint hole_to_hole (min 3mm)))""")
+    cli.fill_zones(path)
+    before = found_by_drc(path)
+    result = server.pcb_add_stitching_vias(path, zone, 2.5)
+    assert result["vias"] > 20
+    assert min(math.dist(a, b) for a in result["positions"] for b in result["positions"]
+               if a != b) > 3
+    cli.fill_zones(path)
+    assert found_by_drc(path) - before == Counter()
+
+
+@needs_pcbnew
 def test_stitching_needs_filled_copper_on_two_layers(poured):
     path, zone = poured
     with pytest.raises(ValueError, match="not filled"):
