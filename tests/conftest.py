@@ -25,7 +25,7 @@ needs_svg_converter = pytest.mark.skipif(
     render.find_converter() is None, reason="no SVG to PNG converter installed"
 )
 
-
+KICAD_CLI = install.find_cli() or "kicad-cli"
 KICAD_MAJOR = int(libtables.kicad_version().split(".")[0])
 
 needs_unix = pytest.mark.skipif(

@@ -126,7 +126,7 @@ def add_library(
         status = "added"
         if row:
             old_uri = str(row.find_value("uri"))
-            if (libtables.expand_path(old_uri, project_dir) == str(library)
+            if (Path(libtables.expand_path(old_uri, project_dir)) == library
                     and not row.find("disabled")):
                 status = "unchanged"
             elif not replace:

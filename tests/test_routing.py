@@ -398,7 +398,8 @@ class TestPcbnewSaves:
 
     def test_project_file_is_left_alone(self, zone_board):
         pro = Path(zone_board).with_suffix(".kicad_pro")
-        pro.write_text('{"text_variables": {"Größe": "5 µm"}, "x_other_tool": {"a": 0.30000000000000004}}')
+        pro.write_text('{"text_variables": {"Größe": "5 µm"}, "x_other_tool": {"a": 0.30000000000000004}}',
+                       encoding="utf-8")
         before = pro.read_bytes()
         cli.set_copper_layers(zone_board, 4)
         cli.fill_zones(zone_board)

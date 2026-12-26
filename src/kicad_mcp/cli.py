@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import shutil
 import subprocess
 import tempfile
 from pathlib import Path
@@ -103,7 +102,7 @@ def _run_pcbnew(script: str, timeout: int = 60, memory: int = PCBNEW_MEMORY) -> 
         if "bad_alloc" in result.stderr or "MemoryError" in result.stderr:
             raise RuntimeError(f"pcbnew needed more than {memory / (1 << 30):.3g} GB of memory and "
                                "was stopped. The file may be damaged.")
-        raise RuntimeError(f"pcbnew script failed: {result.stderr.strip() or result.stdout.strip()}")
+        raise RuntimeError(f"pcbnew script failed: {_process_output(result)}")
     return result.stdout
 
 

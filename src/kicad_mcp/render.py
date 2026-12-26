@@ -296,7 +296,8 @@ def schematic_images(
                                  file_path, "Schematic image export")
         # kicad-cli lists the files as it plots them, in page order. (Its --pages
         # does not select pages in 8.0.9: it always plots the root, so filter here.)
-        plots = sorted(Path(tmp).glob("*.svg"), key=lambda p: log.find(f"/{p.name}'"))
+        said = log.replace("\\", "/")  # paths on Windows
+        plots = sorted(Path(tmp).glob("*.svg"), key=lambda p: said.find(f"/{p.name}'"))
         if not plots:
             raise RuntimeError(f"kicad-cli plotted no sheets of {file_path}.")
         wanted = list(dict.fromkeys(pages)) if pages else list(range(1, len(plots) + 1))

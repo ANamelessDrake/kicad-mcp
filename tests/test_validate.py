@@ -13,6 +13,7 @@ import pytest
 from kicad_mcp import cli, pcb, project, schematic
 from kicad_mcp.sexp_parser import parse_file
 from tests.conftest import (
+    KICAD_CLI,
     needs_footprint_libs,
     needs_kicad_cli,
     needs_pcbnew,
@@ -191,7 +192,7 @@ class TestSchematicRotation:
             path = str(tmp_path / f"r{rotation}.kicad_sch")
             schematic.add_lib_symbol(path, "T:X", [{"number": "1"}])
             add(path, "LONGNAME", 101.6, 101.6, rotation)
-            subprocess.run(["kicad-cli", "sch", "export", "svg", "-e", "-o", str(tmp_path), path],
+            subprocess.run([KICAD_CLI, "sch", "export", "svg", "-e", "-o", str(tmp_path), path],
                            check=True, capture_output=True)
             svg = Path(path).with_suffix(".svg").read_text()
             xs = [float(x) for x in re.findall(r"[ML]\s?(-?[\d.]+)[ ,]", svg)]

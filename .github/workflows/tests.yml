@@ -90,8 +90,21 @@ jobs:
           python-version: "3.13"
       - run: python -m pip install -e ".[dev]"
       - run: ${{ matrix.install }}
+      - name: Set up KiCad's library tables, as its first start does
+        shell: python
+        run: |
+          import shutil
+          from pathlib import Path
+          from kicad_mcp import install, libtables
+          settings = libtables.config_dir()
+          settings.mkdir(parents=True, exist_ok=True)
+          for table in Path(install.library_dirs("template")[0]).glob("*-lib-table"):
+              print("copying", table, "to", shutil.copy(table, settings))
       - run: python tests/smoke.py
-      - name: Whole test suite (trial)
+      - run: python -m pytest -q -ra -n auto --durations=10
+        timeout-minutes: 15
+      - name: Repeat what hung (trial)
         if: always()
-        continue-on-error: true
-        run: python -m pytest -q -ra -n auto
+        run: |
+          python -m pytest -q --durations=0 tests/test_validate.py -k "limit_is_kicads or inner_and_renamed"
+          python -m pytest -q --durations=0 tests/test_validate.py -k "limit_is_kicads or inner_and_renamed"

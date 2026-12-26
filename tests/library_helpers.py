@@ -6,6 +6,7 @@ import subprocess
 
 from kicad_mcp import library
 from kicad_mcp.sexp_parser import QuotedString, escape_sexp_string, format_sexp
+from tests.conftest import KICAD_CLI
 
 ROOT_UUID = "11111111-1111-1111-1111-111111111111"
 FONT = "(effects (font (size 1.27 1.27)))"
@@ -77,7 +78,7 @@ def library_symbol_issues(project, lib_ids, load_from=None):
     (project / "t.kicad_pro").write_text("{}")
     report = project / "erc.json"
     subprocess.run(
-        ["kicad-cli", "sch", "erc", str(sch), "--severity-all", "--format", "json",
+        [KICAD_CLI, "sch", "erc", str(sch), "--severity-all", "--format", "json",
          "-o", str(report)],
         check=True, capture_output=True, env=dict(os.environ),
     )
