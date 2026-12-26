@@ -43,6 +43,7 @@ def table(kind, *rows):
 
 
 def row(name, uri, type_="KiCad", extra=""):
+    uri = uri.replace("\\", "/")  # as KiCad writes Windows paths
     return (f'(lib (name "{name}")(type "{type_}")(uri "{uri}")(options "")'
             f'(descr "about {name}"){extra})')
 

@@ -133,6 +133,9 @@ class TestFreerouting:
 @pytest.fixture
 def fake_java(tmp_path, monkeypatch):
     """Put a shell script in place of java; `-version` answers with version."""
+    if sys.platform == "win32":
+        pytest.skip("needs a Unix shell")
+
     def install(script="exit 0", version="21.0.9"):
         exe = tmp_path / "bin" / "java"
         exe.parent.mkdir(exist_ok=True)

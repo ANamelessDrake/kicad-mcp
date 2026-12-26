@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shutil
+import sys
 import zipfile
 import zlib
 
@@ -170,7 +171,7 @@ def test_svg_works_without_converter_but_png_explains(board4, tmp_path, monkeypa
 @pytest.mark.parametrize("name", ["rsvg-convert", "magick", "inkscape", "convert"])
 def test_each_converter(tmp_path, monkeypatch, name):
     path = shutil.which(name)
-    if not path:
+    if not path or (name == "convert" and sys.platform == "win32"):  # a disk tool there
         pytest.skip(f"{name} not installed")
     monkeypatch.setattr(render, "find_converter",
                         lambda: ("magick" if name == "convert" else name, path))
