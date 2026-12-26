@@ -32,7 +32,7 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: python -m pip install -e ".[dev]"
-      - run: python -m pytest -q -ra
+      - run: python -m pytest -q -ra -n auto
 
   # The whole suite, with real KiCad, its libraries and Freerouting
   kicad:
@@ -66,4 +66,4 @@ jobs:
           ls /usr/share/kicad /usr/share/kicad/demos || true
       - name: Download Freerouting
         run: /opt/venv/bin/python -c "from kicad_mcp import freerouting; print(freerouting._get_freerouting_jar())"
-      - run: /opt/venv/bin/python -m pytest -q -ra
+      - run: /opt/venv/bin/python -m pytest -q -ra -n auto
