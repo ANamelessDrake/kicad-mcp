@@ -13,6 +13,7 @@ from typing import Any
 
 from . import board_items, bom, checks, netlist
 from .guard import BOARD, SCHEMATIC, atomic_write_texts, check_content, check_path, edits
+from .sexp_parser import is_old_board, parse, parse_file
 
 # Seconds. Generous, because dense boards take minutes on slow machines; the
 # limits only exist so that a hung process does not block the server forever.
