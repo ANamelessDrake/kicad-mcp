@@ -77,6 +77,17 @@ def _limit_memory(limit: int) -> str:
     )
 
 
+# KiCad's failed assertions open a message box on Windows, which nobody would click away
+_NO_MESSAGE_BOXES = """\
+if sys.platform == 'win32':
+    try:
+        import wx
+        wx.DisableAsserts()
+    except ImportError:
+        pass
+"""
+
+
 def _run_pcbnew(script: str, timeout: int = 60, memory: int = PCBNEW_MEMORY) -> str:
     """Run a Python script that uses pcbnew, finding the right interpreter.
 
@@ -93,7 +104,7 @@ def _run_pcbnew(script: str, timeout: int = 60, memory: int = PCBNEW_MEMORY) -> 
     env = {**os.environ, "DISPLAY": "", "WAYLAND_DISPLAY": ""}
     try:
         result = subprocess.run(
-            [py, "-c", dies_with_parent() + _limit_memory(memory) + script],
+            [py, "-c", dies_with_parent() + _limit_memory(memory) + _NO_MESSAGE_BOXES + script],
             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout, env=env,
         )
     except subprocess.TimeoutExpired as e:
