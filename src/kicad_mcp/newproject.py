@@ -6,7 +6,7 @@ import tempfile
 from pathlib import Path
 
 from . import cli, fab, hierarchy, libtables, pcb, project, schematic, validate
-from .guard import atomic_write_text, file_lock
+from .guard import atomic_write_text, atomic_write_texts, file_lock
 from .sexp_parser import escape_sexp_string as esc
 from .sexp_parser import parse, parse_file, write_file
 
@@ -65,8 +65,8 @@ def create_project(
             if existing:
                 raise FileExistsError(
                     f"{', '.join(existing)} already exist(s) in {target.parent}; nothing was changed.")
-            for file in files:
-                atomic_write_text(file, draft.with_suffix(file.suffix).read_text(encoding="utf-8"))
+            atomic_write_texts(
+                (file, draft.with_suffix(file.suffix).read_text(encoding="utf-8")) for file in files)
     return {
         "project": str(files[0]), "schematic": str(files[1]), "board": str(files[2]),
         "copper_layers": copper_layers, "fab_preset": fab_preset,

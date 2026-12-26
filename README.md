@@ -248,7 +248,7 @@ src/kicad_mcp/
   jlcpcb.py                       # JLCPCB parts search (public API)
 ```
 
-The server works by directly reading and writing KiCad's S-expression files. A custom parser (`sexp_parser.py`) handles lossless round-trip parsing: it preserves quoting, escapes, number spelling, token ordering and structure, and writes files with KiCad 8's own layout, so a file saved by KiCad comes back byte-for-byte identical apart from the elements that were changed. Writes go to a temporary file that is atomically renamed over the original.
+The server works by directly reading and writing KiCad's S-expression files. A custom parser (`sexp_parser.py`) handles lossless round-trip parsing: it preserves quoting, escapes, number spelling, token ordering and structure, and writes files with KiCad 8's own layout, so a file saved by KiCad comes back byte-for-byte identical apart from the elements that were changed. Writes go to a temporary file that is atomically renamed over the original. An edit that changes several files (a new sheet, annotating or renaming across sheets) prepares all of them first, and if one cannot be saved the others get their old content back.
 
 Schematic pin positions and PCB footprint rotation and flipping follow KiCad's own transforms; the test suite checks them against `kicad-cli` netlists and the values `pcbnew` produces.
 

@@ -25,7 +25,7 @@ from .hierarchy import (
     symbol_lib_id,
     symbol_unit,
 )
-from .sexp_parser import QuotedString, SexpList, load_design, write_file
+from .sexp_parser import QuotedString, SexpList, load_design, write_files
 
 
 @dataclass
@@ -41,10 +41,9 @@ class _OpenDesigns:
         return {self.file} | {f for d in self.designs for f in d.trees}
 
     def save(self) -> dict:
-        """Write the changed files. Returns {"files": [...]} if that is more than one file."""
+        """Write the changed files, all or none. Returns {"files": [...]} if that is more than one file."""
         trees = {f: tree for d in self.designs for f, tree in d.trees.items()}
-        for path in sorted(self.changed):
-            write_file(path, trees[path])
+        write_files((path, trees[path]) for path in sorted(self.changed))
         return {"files": sorted(self.changed)} if self.changed - {self.file} else {}
 
 

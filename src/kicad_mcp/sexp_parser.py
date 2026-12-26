@@ -9,6 +9,7 @@ a file saved by KiCad comes back byte-for-byte identical when untouched.
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Union
 
@@ -381,5 +382,12 @@ def write_file(file_path: str, root: SexpList) -> None:
 
     Refuses to write a schematic into a board's path or the reverse.
     """
-    guard.check_content(file_path, root.tag)
-    guard.atomic_write_text(file_path, format_sexp(root) + "\n")
+    write_files([(file_path, root)])
+
+
+def write_files(files: Iterable[tuple[str, SexpList]]) -> None:
+    """Write several trees as by write_file, in the order given: all of them or none."""
+    files = list(files)
+    for path, root in files:
+        guard.check_content(path, root.tag)
+    guard.atomic_write_texts([(path, format_sexp(root) + "\n") for path, root in files])
