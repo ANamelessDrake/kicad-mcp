@@ -55,6 +55,45 @@ def _without_tracks(path):
     return root
 
 
+_FONT = "(effects (font (size 3 2) (thickness 0.4)))"
+_LINE = '(stroke (width 0.4) (type solid)) (layer "F.Cu")'
+
+
+@needs_footprint_libs
+@needs_pcbnew
+class TestCopperDrawings:
+    """KiCad's DSN export leaves them out, so tracks used to run through them."""
+
+    def _keepouts(self, board, drawing, footprint=None):
+        root = parse_file(board)
+        (pcb._find_footprint(root, footprint) if footprint else root).append(parse(drawing))
+        write_file(board, root)
+        dsn = Path(board).with_suffix(".dsn")
+        routing._export_dsn(Path(board), dsn)
+        return dsn.read_text().count("keepout")
+
+    @pytest.mark.parametrize("drawing", [
+        f"(gr_line (start 14 4) (end 14 12) {_LINE})",
+        f"(gr_arc (start 14 4) (mid 16 8) (end 14 12) {_LINE})",
+        f"(gr_poly (pts (xy 13 4) (xy 15 4) (xy 15 12)) (fill solid) {_LINE})",
+        f'(gr_text "MM" (at 14 8 90) (layer "F.Cu") {_FONT})',
+        f'(gr_text_box "MM" (start 12 4) (end 16 12) (border yes) {_FONT} {_LINE})',
+    ], ids=["line", "arc", "polygon", "text", "text box"])
+    def test_are_fenced(self, board, drawing):
+        assert self._keepouts(board, drawing) == 1
+
+    def test_in_footprints_are_fenced(self, board):
+        assert self._keepouts(board, f'(fp_text user "MM" (at 6 0) (layer "F.Cu") {_FONT})', "R1") == 1
+
+    @pytest.mark.parametrize("drawing", [
+        f"(gr_line (start 8 8) (end 14 12) {_LINE})",
+        '(gr_line (start 14 4) (end 14 12) (stroke (width 0.4) (type solid)) (layer "F.SilkS"))',
+    ], ids=["on a pad", "not copper"])
+    def test_others_are_left_alone(self, board, drawing):
+        pcb.move_footprint(board, "R1", 8.9, 8)
+        assert self._keepouts(board, drawing) == 0
+
+
 @needs_footprint_libs
 @needs_kicad_cli
 @needs_pcbnew
@@ -117,6 +156,23 @@ class TestFreerouting:
         tracks = routing._tracks(parse_file(board))
         assert all(t in tracks for t in kept)
         assert len({routing._shape(t) for t in tracks}) == len(tracks)
+
+    @pytest.mark.parametrize("drawing", [
+        '(gr_text "MMMM" (at 14 8 90) (layer "F.Cu") (effects (font (size 3 2) (thickness 0.4))))',
+        '(gr_circle (center 20 8) (end 20 13) (stroke (width 0.4) (type solid)) (fill none)'
+        ' (layer "F.Cu"))',
+        '(gr_rect (start 1 1) (end 39 29) (stroke (width 0.4) (type solid)) (fill none)'
+        ' (layer "F.Cu"))',
+    ], ids=["text", "ring around a part", "frame around all parts"])
+    def test_copper_drawings_are_obstacles(self, board, drawing):
+        root = parse_file(board)
+        root.append(parse(drawing))
+        write_file(board, root)
+        before = _without_tracks(board)
+        result = routing.autoroute(board, timeout=60)
+        assert result["status"] == "success"
+        assert _without_tracks(board) == before
+        assert not {"clearance", "shorting_items"} & {v.type for v in cli.run_full_drc(board)}
 
     def test_parts_outside_the_outline_are_named(self, board):
         """Synced parts start beside the board; more passes don't help there."""
