@@ -96,10 +96,6 @@ jobs:
           for table in Path(install.library_dirs("template")[0]).glob("*-lib-table"):
               print("copying", table, "to", shutil.copy(table, settings))
       - run: python tests/smoke.py
-      - run: python -m pytest -q -ra -n auto --durations=10
-        timeout-minutes: 15
-      - name: Repeat what hung (trial)
-        if: always()
-        run: |
-          python -m pytest -q --durations=0 tests/test_validate.py -k "limit_is_kicads or inner_and_renamed"
-          python -m pytest -q --durations=0 tests/test_validate.py -k "limit_is_kicads or inner_and_renamed"
+      - name: Download Freerouting
+        run: python -c "from kicad_mcp import freerouting; print(freerouting.get_program())"
+      - run: python -m pytest -q -ra -n auto
