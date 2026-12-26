@@ -100,8 +100,11 @@ def _autoroute_freerouting(
         work_path = copy_with_settings(file_path, work, Path(tmp_dir) / "work")
         dsn, session = work_path.with_suffix(".dsn"), work_path.with_suffix(".ses")
         _export_dsn(work_path, dsn)
-        run = freerouting.route(str(dsn), str(session), freerouting_jar, timeout, max_passes,
-                                ignore_net_classes)
+        if before["unrouted"]:
+            run = freerouting.route(str(dsn), str(session), freerouting_jar, timeout, max_passes,
+                                    ignore_net_classes)
+        else:  # Freerouting would still move tracks around
+            run = freerouting.RoutingRun(passes=0, timed_out=False, routed=False)
         routed = copy.deepcopy(root)
         if run.routed:
             cli.import_ses(str(work_path), str(session))
@@ -134,7 +137,7 @@ def _autoroute_freerouting(
         result["ignored_nets_unrouted"] = skipped[:_MAX_LISTED_NETS]
     notes = []
     if not run.routed:
-        notes.append("Freerouting found nothing left to route.")
+        notes.append("There was nothing left to route.")
     if not geometry.edge_loops(root):
         notes.append("The board has no outline, so tracks were only kept near the footprints.")
     unknown = sorted(set(ignore_net_classes or ()) - set(before["classes"].values()))
