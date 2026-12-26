@@ -18,10 +18,12 @@ import logging
 import os
 import random
 import re
+import shutil
+import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
@@ -36,6 +38,7 @@ except ImportError:  # Windows
 logger = logging.getLogger("kicad_mcp")
 
 _F = TypeVar("_F", bound=Callable[..., Any])
+_T = TypeVar("_T")
 
 DEFAULT_LOCK_TIMEOUT = 30.0
 
@@ -115,23 +118,109 @@ def atomic_write_text(file_path: str | Path, text: str) -> None:
     An interrupted write never leaves a truncated file, and a reader sees the
     old or the new content, never a mix. A symlink is followed, not replaced.
     """
-    target = os.path.realpath(file_path)
-    fd, tmp_path = tempfile.mkstemp(
-        prefix=".kicad_mcp_", suffix=".tmp", dir=os.path.dirname(target)
-    )
+    atomic_write_texts([(file_path, text)])
+
+
+def atomic_write_texts(files: Iterable[tuple[str | Path, str]]) -> None:
+    """Replace the text of several files, in the order given: all of them or none.
+
+    Everything that can take time or run out of space happens first, next to
+    the files, so only renames are left. If one fails, the files already
+    replaced get their old content back and new ones are removed. Each file
+    is replaced as by atomic_write_text. Only a process killed between two of
+    the renames can leave some files new and others old.
+    """
+    files = [(path, os.path.realpath(path), text) for path, text in files]
+    if len({target for _, target, _ in files}) < len(files):
+        raise ValueError("The same file is named twice.")
+    staged: list[tuple[str, str]] = []  # target, its new content
+    backups: dict[str, str | None] = {}  # target -> its old content; None for a new file
+    replaced: list[str] = []
+    try:
+        for _, target, text in files:
+            staged.append((target, _new_file_beside(target, text)))
+        for target, _ in staged[:-1]:  # nothing can fail after the last one
+            backups[target] = _copy_beside(target) if os.path.exists(target) else None
+        for target, new in staged:
+            when_free(lambda: os.replace(new, target))
+            replaced.append(target)
+    except BaseException as e:
+        if len(replaced) < len(files):
+            _put_back(replaced, backups, e)
+        raise
+    finally:
+        for leftover in [new for _, new in staged] + [b for b in backups.values() if b]:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(leftover)
+    for path, _, _ in files:
+        note_if_open_in_kicad(path)
+
+
+def when_free(action: Callable[[], _T]) -> _T:
+    """Do something with a file, on Windows again for up to 2 s while access is denied.
+
+    Windows refuses to replace or open a file at the moments another process
+    has it open, be it a virus scanner or a server that only looks up its path.
+    """
+    deadline = time.monotonic() + 2
+    while True:
+        try:
+            return action()
+        except PermissionError:
+            if sys.platform != "win32" or time.monotonic() > deadline:
+                raise
+        time.sleep(random.uniform(0.005, 0.05))
+
+
+def _put_back(replaced: list[str], backups: dict[str, str | None], cause: BaseException) -> None:
+    """Undo replacements. Raises if one can't be undone, naming where its old content is."""
+    stuck = []
+    for target in reversed(replaced):
+        backup = backups[target]
+        try:
+            if backup is None:
+                when_free(lambda: os.unlink(target))
+            else:
+                when_free(lambda: os.replace(backup, target))
+        except OSError as e:
+            if backup is not None:
+                backups[target] = None  # keep it: it is the only copy
+            stuck.append(f"{target} ({e.strerror}; old content: {backup or 'none, it is new'})")
+    if stuck:
+        raise RuntimeError(
+            f"Saving failed ({cause}), and these files could not be put back: {'; '.join(stuck)}."
+        ) from cause
+
+
+def _temporary_beside(target: str) -> tuple[int, str]:
+    return tempfile.mkstemp(prefix=".kicad_mcp_", suffix=".tmp", dir=os.path.dirname(target))
+
+
+def _new_file_beside(target: str, text: str) -> str:
+    """Write text to a temporary file next to target, with the permissions target should have."""
+    fd, path = _temporary_beside(target)
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
             f.write(text)
         if os.path.exists(target):
-            os.chmod(tmp_path, os.stat(target).st_mode & 0o7777)
+            os.chmod(path, os.stat(target).st_mode & 0o7777)
         else:
-            os.chmod(tmp_path, 0o666 & ~_UMASK)
-        os.replace(tmp_path, target)
+            os.chmod(path, 0o666 & ~_UMASK)
     except BaseException:
-        with contextlib.suppress(FileNotFoundError):
-            os.unlink(tmp_path)
+        os.unlink(path)
         raise
-    note_if_open_in_kicad(file_path)
+    return path
+
+
+def _copy_beside(target: str) -> str:
+    fd, path = _temporary_beside(target)
+    os.close(fd)
+    try:
+        shutil.copy2(target, path)
+    except BaseException:
+        os.unlink(path)
+        raise
+    return path
 
 
 # ── Locking ─────────────────────────────────────────────────────────────────

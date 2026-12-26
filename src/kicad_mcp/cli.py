@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from . import board_items, bom, checks, netlist
-from .guard import BOARD, SCHEMATIC, atomic_write_text, check_path, edits
+from .guard import BOARD, SCHEMATIC, atomic_write_texts, check_path, edits
 from .sexp_parser import parse
 
 # Seconds. Generous, because dense boards take minutes on slow machines; the
@@ -532,9 +532,10 @@ def _edit_with_pcbnew(
         if not saved.is_file():
             raise RuntimeError(f"pcbnew did not save {path.name}; the board was not changed.")
         saved_project = saved.with_suffix(".kicad_pro")
+        results = {path: saved}
         if with_project and saved_project.is_file():
-            atomic_write_text(project, saved_project.read_text(encoding="utf-8"))
-        atomic_write_text(path, saved.read_text(encoding="utf-8"))
+            results = {project: saved_project, path: saved}
+        atomic_write_texts((p, new.read_text(encoding="utf-8")) for p, new in results.items())
     return out
 
 

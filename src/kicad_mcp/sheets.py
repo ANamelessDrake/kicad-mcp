@@ -20,7 +20,7 @@ from .hierarchy import (
     sheet_name,
 )
 from .schematic import _connect_symbols, _insert_item, _make_empty_schematic, _snap
-from .sexp_parser import QuotedString, SexpList, escape_sexp_string as esc, parse, write_file
+from .sexp_parser import QuotedString, SexpList, escape_sexp_string as esc, parse, write_files
 from .sheet_items import check_shape, hierarchical_label_node
 
 _GRID = 1.27
@@ -245,8 +245,7 @@ def add_sheet(
             trees.update(design.trees)
         references = {p: refs for p, refs in references.items() if not p.startswith("#")}
         # The parent last: until it is written, nothing refers to the new sheet
-        for path in sorted(changed, key=lambda p: p == opened.file):
-            write_file(path, trees[path])
+        write_files((path, trees[path]) for path in sorted(changed, key=lambda p: p == opened.file))
         return {
             "uuid": node_uuid(sheet), "file": child_file, "created_file": created, "pins": placed,
             **({"references": references} if references else {}), **_match(sheet, child), **wires,
